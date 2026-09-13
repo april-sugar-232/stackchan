@@ -23,6 +23,12 @@ void setup()
 {
     M5StackChan.begin();
 
+    // begin() の後に張り直す。TxTimeout=0 も必須で、これが無いと PC が
+    // ポートを開いていないとき Serial.printf() が返らず、最初の表示のまま
+    // 固まる。そうなると USB CDC がリセット要求に応えず、書き込みもできなくなる。
+    Serial.begin(115200);
+    Serial.setTxTimeoutMs(0);
+
     auto& d = M5StackChan.Display();
     d.setTextSize(2);
     d.setTextScroll(true);
