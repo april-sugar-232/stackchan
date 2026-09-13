@@ -408,6 +408,16 @@ void setup() {
 
   M5.Display.setBrightness(120); // 0-255
 
+  // SFっぽい見た目にするため、顔をシアンの線画にする。
+  // init() の前に渡さないと、既定の白い顔が一瞬映る。
+  // 吹き出しは前景が輪郭と文字、背景が塗りつぶしなので、黒地にシアンの縁取りになる。
+  ColorPalette palette;
+  palette.set(COLOR_PRIMARY, TFT_CYAN);
+  palette.set(COLOR_BACKGROUND, TFT_BLACK);
+  palette.set(COLOR_BALLOON_FOREGROUND, TFT_CYAN);
+  palette.set(COLOR_BALLOON_BACKGROUND, TFT_BLACK);
+  avatar.setColorPalette(palette);
+
   avatar.init();                 // 顔の描画が別スレッドで走り出す
   avatar.setSpeechFont(&fonts::efontJA_16);   // 既定フォントには日本語の字形が無い
 

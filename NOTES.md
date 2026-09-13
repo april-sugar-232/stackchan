@@ -116,6 +116,13 @@ Wi-Fi 接続前にタップすると問い合わせが失敗し「返事がこ�
 - 日本語を出すには `avatar.setSpeechFont(&fonts::efontJA_16)` が必要。
   既定フォントには日本語の字形が無く、ASCII以外は何も描かれない。
   積むとバイナリが約470KB増える。
+- **色は `ColorPalette` でまとめて変える。** キーは `COLOR_PRIMARY`（顔の線）/
+  `COLOR_SECONDARY` / `COLOR_BACKGROUND` / `COLOR_BALLOON_FOREGROUND`（吹き出しの
+  輪郭と文字）/ `COLOR_BALLOON_BACKGROUND`（吹き出しの塗り）の5つだけ。
+  **この5つ以外のキーを `set()` すると `std::map::end()` を書きに行って壊れる**
+  （`ColorPalette.cpp` に存在チェックが無い）。
+  `avatar.setColorPalette()` は `init()` の前後どちらでも効くが、
+  後だと既定の白い顔が一瞬映るので**前に渡す**。
 
 ### ライトバー・首・頭のタッチ（StackChan-BSP）
 
