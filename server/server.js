@@ -11,6 +11,16 @@ const PORT = Number(process.env.PORT ?? 3000);
 const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
 const API_KEY = process.env.GEMINI_API_KEY;
 
+// 音声合成。出力は 24kHz / 16bit / モノラルの生PCM（audio/l16）で、
+// ヘッダもデコードも無いのでスタックちゃんへそのまま流せる。
+const TTS_MODEL = process.env.TTS_MODEL ?? "gemini-3.1-flash-tts-preview";
+const TTS_VOICE = process.env.TTS_VOICE ?? "Kore";
+const TTS_SAMPLE_RATE = 24000;
+
+// 1秒あたり48KBある。長い音声は本体のメモリを圧迫するので上限を設ける。
+// 10秒ぶん = 約480KB。
+const TTS_MAX_BYTES = 480000;
+
 if (!API_KEY || API_KEY.startsWith("ここに")) {
   console.error("GEMINI_API_KEY が設定されていません。server/.env を確認してください。");
   process.exit(1);
@@ -49,6 +59,27 @@ async function ask(userText) {
   const reply = (res.text ?? "").trim();
   history.push({ role: "model", parts: [{ text: reply }] });
   return reply;
+}
+
+// テキストを音声(生PCM)に変換する。
+async function synthesize(text) {
+  const res = await ai.models.generateContent({
+    model: TTS_MODEL,
+    contents: [{ parts: [{ text }] }],
+    config: {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE } },
+      },
+    },
+  });
+
+  const parts = res.candidates?.[0]?.content?.parts ?? [];
+  const audio = parts.find((p) => p.inlineData)?.inlineData;
+  if (!audio?.data) {
+    throw new Error("音声が返ってこなかった");
+  }
+  return Buffer.from(audio.data, "base64");
 }
 
 function sendJson(res, status, body) {
@@ -94,6 +125,39 @@ const server = createServer(async (req, res) => {
     return sendJson(res, 200, { ok: true });
   }
 
+  // テキストを音声にして返す。本文は JSON ではなく生の PCM バイト列。
+  if (req.method === "POST" && url.pathname === "/tts") {
+    try {
+      const raw = await readBody(req);
+      const { text } = JSON.parse(raw || "{}");
+      if (!text) return sendJson(res, 400, { error: "text がありません" });
+
+      console.log(`  音声にする  : ${text}`);
+      const started = Date.now();
+      const pcm = await synthesize(text);
+      const seconds = pcm.length / (TTS_SAMPLE_RATE * 2);
+      console.log(
+        `  できた      : ${pcm.length.toLocaleString()}バイト ` +
+        `${seconds.toFixed(1)}秒  (${Date.now() - started}ms)`
+      );
+
+      if (pcm.length > TTS_MAX_BYTES) {
+        console.warn(`  長すぎるので ${TTS_MAX_BYTES} バイトで切る`);
+      }
+      const body = pcm.subarray(0, TTS_MAX_BYTES);
+
+      // Content-Length を必ず付ける。本体側が総量を知れると受信ループを組みやすい。
+      res.writeHead(200, {
+        "Content-Type": `audio/l16; rate=${TTS_SAMPLE_RATE}; channels=1`,
+        "Content-Length": body.length,
+      });
+      return res.end(body);
+    } catch (err) {
+      console.error("  音声合成エラー:", err.message);
+      return sendJson(res, 500, { error: String(err.message) });
+    }
+  }
+
   if (req.method === "POST" && url.pathname === "/chat") {
     try {
       const raw = await readBody(req);
@@ -118,7 +182,8 @@ const server = createServer(async (req, res) => {
 // 0.0.0.0 で待ち受ける。localhost だけだとスタックちゃんから繋がらない。
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`スタックちゃんサーバー起動`);
-  console.log(`  モデル : ${MODEL}`);
+  console.log(`  会話   : ${MODEL}`);
+  console.log(`  音声   : ${TTS_MODEL} / 声=${TTS_VOICE}`);
   console.log(`  ポート : ${PORT}`);
   console.log(`  疎通   : curl http://localhost:${PORT}/health`);
 });

@@ -128,15 +128,21 @@ bool syncTime(uint32_t timeoutMs) {
 // 「固まった＝壊れた」ように見える。なので別タスクに投げて loop() は回し続ける。
 
 char replyBuf[512];
-volatile bool replyReady   = false;  // 返事が届いた
+volatile bool replyReady   = false;  // 返事が届いた（loop が吹き出しに出す用）
 volatile bool replyFailed  = false;  // 通信に失敗した
 volatile bool chatInFlight = false;  // いま問い合わせ中
+
+// replyReady は loop() が消費してしまうので、ワーカー用に別のフラグを持つ。
+// 「返事が取れたので、続けて音声にしてよい」の意味。
+bool replyReady2speak = false;
 
 char pendingPrompt[256];             // ワーカーに渡す質問文
 volatile bool requestPending = false;  // ワーカーへの「投げてくれ」の合図
 uint32_t chatStartedMs = 0;            // 問い合わせを始めた時刻（ハング検知用）
 
-const uint32_t CHAT_TIMEOUT_MS = 25000;
+// 1往復に「会話の返事(約1秒)＋音声合成(約3秒)＋再生(音声の長さぶん)」が含まれるので、
+// 以前の25秒では足りない。ハングの保険として機能しつつ、正常系を邪魔しない値にする。
+const uint32_t CHAT_TIMEOUT_MS = 45000;
 
 // 実際に HTTP を投げる部分
 void doChat() {
@@ -172,6 +178,7 @@ void doChat() {
       replyBuf[sizeof(replyBuf) - 1] = '\0';
       Serial.printf("[chat] reply: %s\n", replyBuf);
       replyReady = true;
+      replyReady2speak = true;
     }
   } else {
     Serial.printf("[chat] http failed: %s\n", http.errorToString(code).c_str());
@@ -179,7 +186,105 @@ void doChat() {
   }
 
   http.end();
-  chatInFlight = false;
+  // chatInFlight はここでは下ろさない。この後の音声再生まで含めて「1往復」なので、
+  // ワーカー側で最後にまとめて下ろす。
+}
+
+// ---- 音声再生 ---------------------------------------------------------------
+//
+// サーバーが返すのは 24kHz / 16bit / モノラルの生PCM。ヘッダもデコードも無い。
+// ただし1秒で48KBあり、3秒の返事でも146KB。内蔵RAM(260KB程度)に丸ごと載せるのは
+// 危ないので、受け取りながら少しずつ鳴らす。
+//
+// 【重要】playRaw() はデータをコピーせず、渡したポインタを保持する。
+// 再生が終わる前に書き換えると音が壊れる。
+// キューは1チャンネルにつき2スロットしかないので、バッファを3つ順番に使えば
+// 3周目に戻ってくる頃には必ず再生済みになっている。これが公式推奨の方法。
+
+const size_t   AUDIO_BUFFERS     = 3;
+const size_t   AUDIO_SAMPLES     = 2048;   // 1個 4096バイト ≒ 85ミリ秒ぶん
+const uint32_t AUDIO_SAMPLE_RATE = 24000;
+const int      AUDIO_CHANNEL     = 0;      // 効果音と取り合わないよう専用にする
+
+int16_t audioBuf[AUDIO_BUFFERS][AUDIO_SAMPLES];   // 合計12KB
+
+volatile bool speaking = false;
+
+void playSpeech(const char* text) {
+  uint32_t t0 = millis();
+
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(20000);
+  http.begin(String(SERVER_URL) + "/tts");
+  http.addHeader("Content-Type", "application/json");
+
+  JsonDocument req;
+  req["text"] = text;
+  String body;
+  serializeJson(req, body);
+
+  int code  = http.POST(body);
+  int total = http.getSize();       // Content-Length。総量が分かると進行を管理しやすい
+  Serial.printf("[tts] POST -> %d size=%d (%lums)\n",
+                code, total, (unsigned long)(millis() - t0));
+
+  if (code != 200) {
+    Serial.printf("[tts] failed: %s\n", http.errorToString(code).c_str());
+    http.end();
+    return;
+  }
+
+  WiFiClient* stream = http.getStreamPtr();
+  size_t bufIdx   = 0;
+  int    received = 0;
+  speaking = true;
+
+  while (http.connected() && (total < 0 || received < total)) {
+    size_t want = AUDIO_SAMPLES * sizeof(int16_t);
+    if (total > 0 && (size_t)(total - received) < want) {
+      want = total - received;
+    }
+
+    // バッファ1個ぶん受信する
+    uint8_t* dst    = (uint8_t*)audioBuf[bufIdx];
+    size_t   filled = 0;
+    uint32_t idleSince = millis();
+    while (filled < want) {
+      int avail = stream->available();
+      if (avail > 0) {
+        size_t n = stream->read(dst + filled, min((size_t)avail, want - filled));
+        filled += n;
+        idleSince = millis();
+      } else if (millis() - idleSince > 5000) {
+        Serial.println("[tts] 続きが来ないので打ち切る");
+        break;
+      } else {
+        vTaskDelay(pdMS_TO_TICKS(2));
+      }
+    }
+    if (filled < sizeof(int16_t)) break;
+    received += filled;
+
+    // キューに積む。満杯なら false が返るので空くまで待つ。
+    while (!M5.Speaker.playRaw(audioBuf[bufIdx], filled / sizeof(int16_t),
+                               AUDIO_SAMPLE_RATE, false, 1, AUDIO_CHANNEL)) {
+      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    bufIdx = (bufIdx + 1) % AUDIO_BUFFERS;
+  }
+
+  http.end();
+
+  // 鳴らし終わるまで待つ。ここで抜けるとバッファを再利用して音が壊れる。
+  while (M5.Speaker.isPlaying(AUDIO_CHANNEL)) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  speaking = false;
+
+  Serial.printf("[tts] done. %d bytes = %.1f秒ぶん, 合計 %lums\n",
+                received, received / (float)(AUDIO_SAMPLE_RATE * sizeof(int16_t)),
+                (unsigned long)(millis() - t0));
 }
 
 // 常駐ワーカー。起動時に1つだけ作り、仕事が来るのを待ち続ける。
@@ -192,7 +297,15 @@ void chatWorker(void* param) {
   for (;;) {
     if (requestPending) {
       requestPending = false;
-      doChat();
+
+      doChat();                    // 文字の返事をもらう（吹き出しはここで出る）
+
+      if (replyReady2speak) {      // 返事が取れていれば、続けて声にする
+        replyReady2speak = false;
+        playSpeech(replyBuf);
+      }
+
+      chatInFlight = false;        // 声を出し終えて、ようやく1往復ぶん完了
     }
     vTaskDelay(pdMS_TO_TICKS(50));
   }
@@ -262,11 +375,11 @@ void setup() {
     // 続けて鳴らすには少し間を空ける必要がある。
     Serial.printf("[spk] enabled=%d volume=%d\n",
                   (int)M5.Speaker.isEnabled(), M5.Speaker.getVolume());
-    M5.Speaker.tone(784, 120);   // ソ
+    M5.Speaker.tone(784, 120, 1);   // ソ
     delay(140);
-    M5.Speaker.tone(988, 120);   // シ
+    M5.Speaker.tone(988, 120, 1);   // シ
     delay(140);
-    M5.Speaker.tone(1319, 200);  // ミ（1オクターブ上）
+    M5.Speaker.tone(1319, 200, 1);  // ミ（1オクターブ上）
   } else {
     avatar.setExpression(Expression::Sad);
     startSpeech("Wi-Fiダメだった");
@@ -308,13 +421,13 @@ void loop() {
       // 起動直後など、まだ繋がっていないうちに触られた場合。
       // ここで弾かないと「返事がこなかった」と出て、原因が分かりにくい。
       Serial.println("[touch] Wi-Fi未接続なので無視");
-      M5.Speaker.tone(220, 150);   // 低い音で「まだだよ」
+      M5.Speaker.tone(220, 150, 1);   // 低い音で「まだだよ」
       avatar.setExpression(Expression::Sleepy);
       startSpeech("まだつながってないよ");
     } else if (chatInFlight) {
       Serial.println("[touch] 返事待ちなので無視");   // 連打しても API は飛ばない
     } else {
-      M5.Speaker.tone(1047, 60);   // タップの手応え
+      M5.Speaker.tone(1047, 60, 1);   // タップの手応え
       avatar.setExpression(Expression::Doubt);
       startSpeech("んーと");
       askServer(prompts[promptIndex]);
@@ -335,7 +448,7 @@ void loop() {
   // 別タスクが返事を持ち帰ったら表示する
   if (replyReady) {
     replyReady = false;
-    M5.Speaker.tone(1568, 80);   // 返事が来た合図
+    M5.Speaker.tone(1568, 80, 1);   // 返事が来た合図
     avatar.setExpression(Expression::Happy);
     startSpeech(replyBuf);
   }
