@@ -35,6 +35,12 @@ PowerShell なら `& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m p
 - **`pio.exe` は Smart App Control にブロックされる。** Python 経由で呼ぶ。
   VS Code の PlatformIO 拡張のボタンも同じ理由で効かない可能性がある。
   なお **コンパイラ本体はブロックされない**（検証済み）。
+- **環境を指定しない `run -t upload` は全環境に書き込む**（2026-09-14 に踏んだ）。
+  `platformio.ini` に定義した順に焼くので、最後の `servo-test` が実機に残り、
+  本番のつもりが `> Touch screen to start` で止まって見える。
+  `[platformio] default_envs = m5stack-cores3` を入れて塞いだ。
+  **`servo-test` を焼いた後に本番へ戻すときは、症状が「画面が変わらない」ではなく
+  「別のファームが動いている」になることを思い出すこと。**
 
 ### シリアル（重要）
 
