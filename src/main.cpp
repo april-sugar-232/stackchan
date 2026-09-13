@@ -216,6 +216,32 @@ int16_t audioBuf[AUDIO_BUFFERS][AUDIO_SAMPLES];   // 合計12KB
 
 volatile bool speaking = false;
 
+// 口の開き具合(0.0〜1.0)。通信タスクが書き、loop() が Avatar に渡す。
+volatile float mouthTarget = 0.0f;
+
+// この音量で口を全開にする。声が小さくて口が動かないなら下げる。
+const float MOUTH_FULL_OPEN_AMP = 6000.0f;
+
+// 1チャンク内の平均音量を求める。全サンプル見る必要はないので4つおきに拾う。
+float chunkAmplitude(const int16_t* samples, size_t count) {
+  if (count == 0) return 0.0f;
+  uint32_t sum = 0;
+  size_t   n   = 0;
+  for (size_t i = 0; i < count; i += 4) {
+    int32_t v = samples[i];          // int16 のまま負を反転すると -32768 で溢れる
+    sum += (v < 0) ? -v : v;
+    n++;
+  }
+  return (n > 0) ? (float)sum / (float)n : 0.0f;
+}
+
+float amplitudeToMouth(float meanAbs) {
+  float r = meanAbs / MOUTH_FULL_OPEN_AMP;
+  if (r > 1.0f) r = 1.0f;
+  if (r < 0.05f) r = 0.0f;           // 無音で口がプルプルしないように
+  return r;
+}
+
 void playSpeech(const char* text) {
   uint32_t t0 = millis();
 
@@ -244,6 +270,7 @@ void playSpeech(const char* text) {
   WiFiClient* stream = http.getStreamPtr();
   size_t bufIdx   = 0;
   int    received = 0;
+  float  chunkAmp[AUDIO_BUFFERS] = {0.0f};   // バッファごとの音量。口パクに使う
   speaking = true;
 
   while (http.connected() && (total < 0 || received < total)) {
@@ -272,20 +299,31 @@ void playSpeech(const char* text) {
     if (filled < sizeof(int16_t)) break;
     received += filled;
 
+    // このチャンクの音量を覚えておく（鳴るのはもう少し先）
+    chunkAmp[bufIdx] = chunkAmplitude(audioBuf[bufIdx], filled / sizeof(int16_t));
+
     // キューに積む。満杯なら false が返るので空くまで待つ。
     while (!M5.Speaker.playRaw(audioBuf[bufIdx], filled / sizeof(int16_t),
                                AUDIO_SAMPLE_RATE, false, 1, AUDIO_CHANNEL)) {
       vTaskDelay(pdMS_TO_TICKS(2));
     }
+
+    // 口は「いま鳴っている音」に合わせる。
+    // 積んだ直後にキューへ入っているのは「1つ前」と「今積んだぶん」の2つで、
+    // 実際に鳴っているのは1つ前。そのぶんずらさないと口が音より先に動く。
+    mouthTarget = amplitudeToMouth(chunkAmp[(bufIdx + AUDIO_BUFFERS - 1) % AUDIO_BUFFERS]);
+
     bufIdx = (bufIdx + 1) % AUDIO_BUFFERS;
   }
 
   http.end();
 
   // 鳴らし終わるまで待つ。ここで抜けるとバッファを再利用して音が壊れる。
+  // 残りを鳴らしている間も口は動かしたいので、最後のチャンクの音量を維持する。
   while (M5.Speaker.isPlaying(AUDIO_CHANNEL)) {
     vTaskDelay(pdMS_TO_TICKS(10));
   }
+  mouthTarget = 0.0f;   // 喋り終わったら口を閉じる
   speaking = false;
 
   Serial.printf("[tts] done. %d bytes = %.1f秒ぶん, 合計 %lums\n",
@@ -416,6 +454,10 @@ void loop() {
   M5.update();                   // ボタン・タッチの状態を読み直す。毎回必要
 
   updateSpeech();                // セリフを少しずつ進める
+
+  // 口の開き具合を反映する。通信タスクが音量から計算した値をここで渡す。
+  // Avatar 側に自動の口アニメーションは無いので、書いた値がそのまま出る。
+  avatar.setMouthOpenRatio(mouthTarget);
 
   auto touch = M5.Touch.getDetail();
   if (touch.isPressed()) touchSeen++;
