@@ -142,6 +142,20 @@ volatile bool chatInFlight = false;  // いま問い合わせ中
 // 「返事が取れたので、続けて音声にしてよい」の意味。
 bool replyReady2speak = false;
 
+// サーバーが返事と一緒に選んでくれた表情。文字列で来る。
+char emotionBuf[16] = "neutral";
+
+// サーバーの文字列を Avatar の表情に対応づける。
+// 知らない値が来たら neutral にする（サーバー側を直しても焼き直さずに済む）。
+Expression emotionToExpression(const char* name) {
+  if (strcmp(name, "happy")  == 0) return Expression::Happy;
+  if (strcmp(name, "sleepy") == 0) return Expression::Sleepy;
+  if (strcmp(name, "doubt")  == 0) return Expression::Doubt;
+  if (strcmp(name, "sad")    == 0) return Expression::Sad;
+  if (strcmp(name, "angry")  == 0) return Expression::Angry;
+  return Expression::Neutral;
+}
+
 char pendingPrompt[256];             // ワーカーに渡す質問文
 volatile bool requestPending = false;  // ワーカーへの「投げてくれ」の合図
 uint32_t chatStartedMs = 0;            // 問い合わせを始めた時刻（ハング検知用）
@@ -182,7 +196,12 @@ void doChat() {
       const char* reply = resDoc["reply"] | "";
       strncpy(replyBuf, reply, sizeof(replyBuf) - 1);
       replyBuf[sizeof(replyBuf) - 1] = '\0';
-      Serial.printf("[chat] reply: %s\n", replyBuf);
+
+      const char* emotion = resDoc["emotion"] | "neutral";
+      strncpy(emotionBuf, emotion, sizeof(emotionBuf) - 1);
+      emotionBuf[sizeof(emotionBuf) - 1] = '\0';
+
+      Serial.printf("[chat] reply: %s  (%s)\n", replyBuf, emotionBuf);
       replyReady = true;
       replyReady2speak = true;
     }
@@ -500,7 +519,7 @@ void loop() {
   // 吹き出しはステータス表示（接続中・エラーなど）専用にする。
   if (replyReady) {
     replyReady = false;
-    avatar.setExpression(Expression::Happy);
+    avatar.setExpression(emotionToExpression(emotionBuf));   // 内容に合った顔にする
     hideSpeech();                   // 「んーと」を消す
   }
   if (replyFailed) {

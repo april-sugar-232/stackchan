@@ -38,11 +38,22 @@ const SYSTEM_PROMPT = `あなたは「スタックちゃん」という小さな
 必ず守ること:
 - 返事は日本語で、40文字以内。長くしない。
 - 箇条書きや記号、絵文字は使わない。話し言葉だけ。
-- 分からないことは素直に分からないと言う。`;
+- 分からないことは素直に分からないと言う。
+
+返事に合う表情も選んでください:
+- neutral: ふつう。特に感情が動いていないとき
+- happy:   うれしい、楽しい、ほめられた
+- sleepy:  眠い、のんびり、気だるい
+- doubt:   疑問、困惑、分からない
+- sad:     悲しい、残念、申し訳ない
+- angry:   怒り、不満、抗議`;
 
 // 直近の会話を覚えておく。多すぎると毎回のトークンが増えるので上限を設ける。
 const MAX_TURNS = 10;
 let history = [];
+
+// Avatar が持っている表情。これ以外を返されても本体側で解釈できない。
+const EMOTIONS = ["neutral", "happy", "sleepy", "doubt", "sad", "angry"];
 
 async function ask(userText) {
   history.push({ role: "user", parts: [{ text: userText }] });
@@ -50,15 +61,41 @@ async function ask(userText) {
     history = history.slice(-MAX_TURNS * 2);
   }
 
+  // 返事と一緒に表情も決めてもらう。
+  // 別のAPI呼び出しで感情分類する案もあるが、遅延もコストも倍になるので
+  // 1回の呼び出しで両方返させる。スキーマを渡せば形は保証される。
   const res = await ai.models.generateContent({
     model: MODEL,
     contents: history,
-    config: { systemInstruction: SYSTEM_PROMPT },
+    config: {
+      systemInstruction: SYSTEM_PROMPT,
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "OBJECT",
+        properties: {
+          reply:   { type: "STRING", description: "スタックちゃんの返事" },
+          emotion: { type: "STRING", enum: EMOTIONS, description: "返事に合う表情" },
+        },
+        required: ["reply", "emotion"],
+      },
+    },
   });
 
-  const reply = (res.text ?? "").trim();
+  let reply = "";
+  let emotion = "neutral";
+  try {
+    const parsed = JSON.parse(res.text ?? "{}");
+    reply = String(parsed.reply ?? "").trim();
+    if (EMOTIONS.includes(parsed.emotion)) emotion = parsed.emotion;
+  } catch (err) {
+    // スキーマを渡しているので通常ここには来ないが、来ても会話は止めない
+    console.warn("  JSONとして読めなかった:", (res.text ?? "").slice(0, 120));
+    reply = (res.text ?? "").trim();
+  }
+
+  // 履歴に積むのは返事の本文だけ。JSONごと入れると、それを真似た出力を誘発する。
   history.push({ role: "model", parts: [{ text: reply }] });
-  return reply;
+  return { reply, emotion };
 }
 
 // テキストを音声(生PCM)に変換する。
@@ -166,10 +203,11 @@ const server = createServer(async (req, res) => {
 
       console.log(`  なんて言われた: ${text}`);
       const started = Date.now();
-      const reply = await ask(text);
-      console.log(`  なんて答えた  : ${reply}  (${Date.now() - started}ms)`);
+      const { reply, emotion } = await ask(text);
+      console.log(`  なんて答えた  : ${reply}`);
+      console.log(`  どんな顔で    : ${emotion}  (${Date.now() - started}ms)`);
 
-      return sendJson(res, 200, { reply });
+      return sendJson(res, 200, { reply, emotion });
     } catch (err) {
       console.error("  エラー:", err.message);
       return sendJson(res, 500, { error: String(err.message) });
