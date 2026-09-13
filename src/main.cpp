@@ -235,8 +235,8 @@ int16_t audioBuf[AUDIO_BUFFERS][AUDIO_SAMPLES];   // 合計12KB
 
 volatile bool speaking = false;
 
-// 音声合成に失敗した。無料枠のレート制限(429)で普通に起きるので、
-// 黙って落とさず、代わりに返事を吹き出しに出して内容だけでも伝える。
+// 音声合成に失敗したとき用。通信断やサーバー停止で起こりうる。
+// 黙って終わらせず、返事を吹き出しに出して内容だけでも伝える。
 volatile bool ttsFailed  = false;
 volatile int  ttsFailCode = 0;
 
@@ -286,10 +286,7 @@ void playSpeech(const char* text) {
                 code, total, (unsigned long)(millis() - t0));
 
   if (code != 200) {
-    // 429 は無料枠のレート制限。少し待てば回復するので異常ではない。
-    Serial.printf("[tts] failed: %d %s%s\n", code,
-                  http.errorToString(code).c_str(),
-                  code == 429 ? "  (レート制限。しばらく待てば回復する)" : "");
+    Serial.printf("[tts] failed: %d %s\n", code, http.errorToString(code).c_str());
     ttsFailCode = code;
     ttsFailed   = true;      // loop() が吹き出しに逃がす
     http.end();
@@ -541,7 +538,7 @@ void loop() {
   }
 
   // 声が出せなかったときは、せめて内容を読めるようにする。
-  // 無料枠のレート制限(429)で普通に起きるので、無言で終わらせない。
+  // 無言で終わると壊れたようにしか見えないため。
   if (ttsFailed) {
     ttsFailed = false;
     Serial.printf("[tts] 声にできなかった(%d)ので吹き出しに出す\n", ttsFailCode);
