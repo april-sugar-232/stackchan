@@ -31,6 +31,11 @@ PIO="$USERPROFILE/.platformio/penv/Scripts/python.exe"
 "$PIO" -m platformio device list      # 接続中のポート一覧
 ```
 
+**書き込みには `PYTHONIOENCODING=utf-8` が要る。** このPCではユーザー環境変数に
+設定済みだが、無い環境ではコマンドの先頭に付けること。付けないと esptool の進捗バーを
+cp932 に変換できず `UnicodeEncodeError` で落ちる。ブートローダの書き込み中に落ちると
+画面が真っ暗になるが、焼き直せば直る（NOTES.md 参照）。
+
 PowerShell では `& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m platformio run`
 
 シリアルログの読み取りは自作スクリプトを使う（`pio device monitor` より取りこぼしが少ない）:

@@ -35,6 +35,14 @@ PowerShell なら `& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" -m p
 - **`pio.exe` は Smart App Control にブロックされる。** Python 経由で呼ぶ。
   VS Code の PlatformIO 拡張のボタンも同じ理由で効かない可能性がある。
   なお **コンパイラ本体はブロックされない**（検証済み）。
+- **書き込みには `PYTHONIOENCODING=utf-8` が必須**（2026-09-14 に判明）。
+  esptool 5.x の進捗バーは `█` `░` を使うが、日本語 Windows の標準出力は cp932 なので
+  変換できず、**PlatformIO 側が `UnicodeEncodeError` で落ちる**。
+  厄介なのは死に方で、`Writing 'bootloader.bin' at 0x00000000...` の直後に落ちるため
+  **ブートローダが中途半端なまま残り、画面が真っ暗になる**。
+  一見すると本体が壊れたように見えるが、ROM ブートローダは生きているので焼き直せば直る。
+  **実機が生きているかは `[System.IO.Ports.SerialPort]::getportnames()` と、
+  `Get-PnpDevice` に `VID_303A&PID_1001` が出るかで判断できる**（出れば USB は応答している）。
 - **環境を指定しない `run -t upload` は全環境に書き込む**（2026-09-14 に踏んだ）。
   `platformio.ini` に定義した順に焼くので、最後の `servo-test` が実機に残り、
   本番のつもりが `> Touch screen to start` で止まって見える。
