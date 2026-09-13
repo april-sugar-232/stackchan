@@ -1,0 +1,15 @@
+# PlatformIO のビルド成果物と、取得済みライブラリの実体。
+# 消してもビルドし直せば再生成される。
+.pio/
+
+# VS Code の設定。c_cpp_properties.json などマシン固有の絶対パスを含む。
+.vscode/
+
+# Wi-Fi の SSID / パスワードなど。
+# 雛形は include/secrets.h.example を参照。
+include/secrets.h
+
+# 作業中のバックアップ
+*.bak
+
+# server/ 配下の node_modules と .env は server/.gitignore 側で除外している
