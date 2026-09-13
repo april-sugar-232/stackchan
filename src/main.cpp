@@ -134,13 +134,15 @@ bool syncTime(uint32_t timeoutMs) {
 // 「固まった＝壊れた」ように見える。なので別タスクに投げて loop() は回し続ける。
 
 char replyBuf[512];
-volatile bool replyReady   = false;  // 返事が届いた（loop が吹き出しに出す用）
 volatile bool replyFailed  = false;  // 通信に失敗した
 volatile bool chatInFlight = false;  // いま問い合わせ中
 
-// replyReady は loop() が消費してしまうので、ワーカー用に別のフラグを持つ。
-// 「返事が取れたので、続けて音声にしてよい」の意味。
+// 返事が取れたので続けて音声にしてよい、の意味。ワーカーの中だけで使う。
 bool replyReady2speak = false;
+
+// 実際に声が鳴り始めた合図。loop() がこれを見て表情を変え、吹き出しを消す。
+// 「返事が届いた」ではなく「声が出た」で切り替えたいので、専用のフラグを持つ。
+volatile bool speechStarted = false;
 
 // サーバーが返事と一緒に選んでくれた表情。文字列で来る。
 char emotionBuf[16] = "neutral";
@@ -202,7 +204,6 @@ void doChat() {
       emotionBuf[sizeof(emotionBuf) - 1] = '\0';
 
       Serial.printf("[chat] reply: %s  (%s)\n", replyBuf, emotionBuf);
-      replyReady = true;
       replyReady2speak = true;
     }
   } else {
@@ -329,9 +330,13 @@ void playSpeech(const char* text) {
     chunkAmp[bufIdx] = chunkAmplitude(audioBuf[bufIdx], filled / sizeof(int16_t));
 
     // キューに積む。満杯なら false が返るので空くまで待つ。
+    bool isFirstChunk = (received == (int)filled);
     while (!M5.Speaker.playRaw(audioBuf[bufIdx], filled / sizeof(int16_t),
                                AUDIO_SAMPLE_RATE, false, 1, AUDIO_CHANNEL)) {
       vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    if (isFirstChunk) {
+      speechStarted = true;    // ここが実際に声の出る瞬間。loop() が顔を切り替える
     }
 
     // 口は「いま鳴っている音」に合わせる。
@@ -387,8 +392,8 @@ void askServer(const char* prompt) {
   strncpy(pendingPrompt, prompt, sizeof(pendingPrompt) - 1);
   pendingPrompt[sizeof(pendingPrompt) - 1] = '\0';
 
-  replyReady = false;
   replyFailed = false;
+  speechStarted = false;
   chatStartedMs = millis();
   chatInFlight = true;
   requestPending = true;      // これを最後に立てる。ワーカーが走り出す合図
@@ -521,16 +526,17 @@ void loop() {
     startSpeech("返事がこなかった");
   }
 
-  // 別タスクが返事を持ち帰ったとき。
+  // 声が出た瞬間に、表情を変えて「んーと」を消す。
   //
-  // 返事の内容は吹き出しに出さない。声で伝わるうえ、文字は約1秒後・声は約4秒後に
-  // 出るので、そもそも同期しない。読み終わってから喋り出すので字幕にもならなかった。
-  // 吹き出しはステータス表示（接続中・エラーなど）専用にする。
-  if (replyReady) {
-    replyReady = false;
-    avatar.setExpression(emotionToExpression(emotionBuf));   // 内容に合った顔にする
-    hideSpeech();                   // 「んーと」を消す
+  // 返事の文字が届いた時点（約1秒）でやると、そこから発声（約4秒）までの間、
+  // 表情だけ先に変わって黙っている状態になり、ちぐはぐに見える。
+  // 音・口・表情の変化を同じ瞬間に揃えるため、発声開始まで待つ。
+  if (speechStarted) {
+    speechStarted = false;
+    avatar.setExpression(emotionToExpression(emotionBuf));
+    hideSpeech();
   }
+
   if (replyFailed) {
     replyFailed = false;
     avatar.setExpression(Expression::Sad);
@@ -542,6 +548,7 @@ void loop() {
   if (ttsFailed) {
     ttsFailed = false;
     Serial.printf("[tts] 声にできなかった(%d)ので吹き出しに出す\n", ttsFailCode);
+    avatar.setExpression(emotionToExpression(emotionBuf));   // 声が無くても表情は出す
     startSpeech(replyBuf);
   }
 
