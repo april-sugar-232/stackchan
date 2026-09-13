@@ -190,8 +190,19 @@ const server = createServer(async (req, res) => {
       });
       return res.end(body);
     } catch (err) {
-      console.error("  音声合成エラー:", err.message);
-      return sendJson(res, 500, { error: String(err.message) });
+      const msg = String(err.message ?? err);
+
+      // 無料枠のレート制限。TTS モデルは上限が低く、続けて試すと普通に当たる。
+      // 少し待てば回復するので、本体側が区別できるよう 429 のまま返す。
+      const isQuota = /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(msg);
+      if (isQuota) {
+        const retry = msg.match(/"retryDelay"\s*:\s*"([^"]+)"/)?.[1] ?? "不明";
+        console.warn(`  レート制限(429)。${retry} ほど待てば回復する`);
+        return sendJson(res, 429, { error: "rate_limited", retryAfter: retry });
+      }
+
+      console.error("  音声合成エラー:", msg.slice(0, 300));
+      return sendJson(res, 500, { error: msg.slice(0, 300) });
     }
   }
 

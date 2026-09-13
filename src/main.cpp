@@ -235,6 +235,11 @@ int16_t audioBuf[AUDIO_BUFFERS][AUDIO_SAMPLES];   // 合計12KB
 
 volatile bool speaking = false;
 
+// 音声合成に失敗した。無料枠のレート制限(429)で普通に起きるので、
+// 黙って落とさず、代わりに返事を吹き出しに出して内容だけでも伝える。
+volatile bool ttsFailed  = false;
+volatile int  ttsFailCode = 0;
+
 // 口の開き具合(0.0〜1.0)。通信タスクが書き、loop() が Avatar に渡す。
 volatile float mouthTarget = 0.0f;
 
@@ -281,7 +286,12 @@ void playSpeech(const char* text) {
                 code, total, (unsigned long)(millis() - t0));
 
   if (code != 200) {
-    Serial.printf("[tts] failed: %s\n", http.errorToString(code).c_str());
+    // 429 は無料枠のレート制限。少し待てば回復するので異常ではない。
+    Serial.printf("[tts] failed: %d %s%s\n", code,
+                  http.errorToString(code).c_str(),
+                  code == 429 ? "  (レート制限。しばらく待てば回復する)" : "");
+    ttsFailCode = code;
+    ttsFailed   = true;      // loop() が吹き出しに逃がす
     http.end();
     return;
   }
@@ -495,7 +505,7 @@ void loop() {
       Serial.println("[touch] 返事待ちなので無視");   // 連打しても API は飛ばない
     } else {
       M5.Speaker.tone(1047, 60, 1);   // タップの手応え
-      avatar.setExpression(Expression::Doubt);
+      avatar.setExpression(Expression::Neutral);   // 考え中は素の顔でいる
       startSpeech("んーと");
       askServer(prompts[promptIndex]);
       promptIndex = (promptIndex + 1) % promptCount;
@@ -527,6 +537,22 @@ void loop() {
     avatar.setExpression(Expression::Sad);
     startSpeech("サーバーにつながらない");
   }
+
+  // 声が出せなかったときは、せめて内容を読めるようにする。
+  // 無料枠のレート制限(429)で普通に起きるので、無言で終わらせない。
+  if (ttsFailed) {
+    ttsFailed = false;
+    Serial.printf("[tts] 声にできなかった(%d)ので吹き出しに出す\n", ttsFailCode);
+    startSpeech(replyBuf);
+  }
+
+  // 喋り終わったら素の顔に戻す。
+  // 表情は返事の内容に合わせて変えているが、いつまでも残すと不自然なため。
+  static bool wasSpeaking = false;
+  if (wasSpeaking && !speaking) {
+    avatar.setExpression(Expression::Neutral);
+  }
+  wasSpeaking = speaking;
 
   // CoreS3 は起動直後のログを取りこぼすので、定期的に状態を出しておく。
   static uint32_t lastBeatMs = 0;
