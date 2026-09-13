@@ -441,7 +441,9 @@ void setup() {
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
     syncTime(10000);
     avatar.setExpression(Expression::Happy);
-    startSpeech("つながったよ。画面をさわってね");
+    // 吹き出しは1ページ全角8文字。長いとページ送りになり、
+    // 読み終わる前に次のページへ行って中途半端に見える。1ページに収める。
+    startSpeech("話しかけてね");
 
     // 起動チャイム。ここで音が出れば、スピーカーのハードは正常と確定できる。
     // tone(周波数Hz, 長さms) は鳴らし終わるのを待たずに戻るので、
@@ -500,7 +502,7 @@ void loop() {
       Serial.println("[touch] Wi-Fi未接続なので無視");
       M5.Speaker.tone(220, 150, 1);   // 低い音で「まだだよ」
       avatar.setExpression(Expression::Sleepy);
-      startSpeech("まだつながってないよ");
+      startSpeech("まだまってね");
     } else if (chatInFlight) {
       Serial.println("[touch] 返事待ちなので無視");   // 連打しても API は飛ばない
     } else {
@@ -535,7 +537,7 @@ void loop() {
   if (replyFailed) {
     replyFailed = false;
     avatar.setExpression(Expression::Sad);
-    startSpeech("サーバーにつながらない");
+    startSpeech("サーバーがないよ");
   }
 
   // 声が出せなかったときは、せめて内容を読めるようにする。
