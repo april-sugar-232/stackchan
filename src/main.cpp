@@ -60,6 +60,12 @@ void startSpeech(const char* text) {
   lastTypeMs = millis();
 }
 
+// 吹き出しごと消す。Balloon は空文字なら何も描かない実装なので、
+// 空を渡せば枠ごと消える。
+void hideSpeech() {
+  startSpeech("");
+}
+
 // loop() から毎回呼ぶ。時間が来ていれば1文字ぶん進める。
 void updateSpeech() {
   if (fullTextBuf[byteIndex] == '\0') return;   // もう出しきった
@@ -445,12 +451,15 @@ void loop() {
     startSpeech("返事がこなかった");
   }
 
-  // 別タスクが返事を持ち帰ったら表示する
+  // 別タスクが返事を持ち帰ったとき。
+  //
+  // 返事の内容は吹き出しに出さない。声で伝わるうえ、文字は約1秒後・声は約4秒後に
+  // 出るので、そもそも同期しない。読み終わってから喋り出すので字幕にもならなかった。
+  // 吹き出しはステータス表示（接続中・エラーなど）専用にする。
   if (replyReady) {
     replyReady = false;
-    M5.Speaker.tone(1568, 80, 1);   // 返事が来た合図
     avatar.setExpression(Expression::Happy);
-    startSpeech(replyBuf);
+    hideSpeech();                   // 「んーと」を消す
   }
   if (replyFailed) {
     replyFailed = false;
