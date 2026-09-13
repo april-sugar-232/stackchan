@@ -11,8 +11,7 @@ const PORT = Number(process.env.PORT ?? 3000);
 const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
 const API_KEY = process.env.GEMINI_API_KEY;
 
-// 音声合成。出力は 24kHz / 16bit / モノラルの生PCM（audio/l16）で、
-// ヘッダもデコードも無いのでスタックちゃんへそのまま流せる。
+// 音声合成。出力は 24kHz / 16bit / モノラルの生PCM（audio/l16）。
 const TTS_MODEL = process.env.TTS_MODEL ?? "gemini-3.1-flash-tts-preview";
 const TTS_VOICE = process.env.TTS_VOICE ?? "Kore";
 const TTS_SAMPLE_RATE = 24000;
@@ -28,10 +27,9 @@ if (!API_KEY || API_KEY.startsWith("ここに")) {
 
 const ai = new GoogleGenAI({ apiKey: API_KEY });
 
-// スタックちゃんの人格。ここを書き換えると性格が変わる。
-//
-// 「短く答えて」を強く指示しているのは実装上の都合で、
-// 吹き出しが1ページ全角8文字しか出せないため。長い返事はページ送りが延々続いてしまう。
+// スタックちゃんの人格。ここを書き換えると性格が変わる（焼き直し不要）。
+// 「短く答えて」を強く指示しているのは、音声合成の時間が返事の長さにほぼ比例し、
+// 長いほど待たされるため。
 const SYSTEM_PROMPT = `あなたは「スタックちゃん」という小さな卓上ロボットです。
 親しみやすく、少しとぼけた可愛げのある口調で話します。
 
@@ -61,9 +59,7 @@ async function ask(userText) {
     history = history.slice(-MAX_TURNS * 2);
   }
 
-  // 返事と一緒に表情も決めてもらう。
-  // 別のAPI呼び出しで感情分類する案もあるが、遅延もコストも倍になるので
-  // 1回の呼び出しで両方返させる。スキーマを渡せば形は保証される。
+  // 返事と表情を1回の呼び出しで両方返させる。スキーマを渡せば形は保証される。
   const res = await ai.models.generateContent({
     model: MODEL,
     contents: history,

@@ -15,8 +15,6 @@ using namespace m5avatar;
 Avatar avatar;
 
 // ---- しゃべり演出 -----------------------------------------------------------
-// Avatar::setSpeechText() は String にコピーする（ポインタは保持しない）。
-// なので中身を書き換えただけでは画面に反映されず、変更のたびに呼び直す必要がある。
 char speechBuf[128];
 
 char fullTextBuf[512];       // 表示したい全文をここに持つ
@@ -31,8 +29,7 @@ bool pageWaiting    = false; // ページ送り待ちか
 const uint32_t TYPE_INTERVAL_MS = 90;   // 1文字あたりの間隔。小さいほど早口
 const uint32_t PAGE_PAUSE_MS    = 700;  // ページが埋まってから切り替えるまでの間
 
-// Balloon は折り返さず、フォントを2倍に拡大して1行で描く。
-// 画面からはみ出さない幅は約285pxで、efontJA_16(2倍=32px/字) だと全角8文字が限界。
+// Balloon は折り返さないので、1ページに入るのは全角8文字まで
 const int MAX_VISIBLE_CHARS = 8;
 
 // UTF-8 の先頭バイトから、その文字が何バイトで構成されるかを返す。
@@ -60,8 +57,7 @@ void startSpeech(const char* text) {
   lastTypeMs = millis();
 }
 
-// 吹き出しごと消す。Balloon は空文字なら何も描かない実装なので、
-// 空を渡せば枠ごと消える。
+// 吹き出しごと消す（空文字を渡すと Balloon は何も描かない）
 void hideSpeech() {
   startSpeech("");
 }
@@ -113,8 +109,8 @@ bool connectWiFi(uint32_t timeoutMs) {
   return WiFi.status() == WL_CONNECTED;
 }
 
-// NTP で時刻を合わせる。ESP32 には電池式の時計が無いので起動のたびに取り直す。
-// HTTPS の証明書検証に時刻を使うため、狂っていると後で API が失敗する。
+// NTP で時刻を合わせる。電池式の時計が無いので起動のたびに取り直す。
+// 狂っていると HTTPS の証明書検証が通らない。
 bool syncTime(uint32_t timeoutMs) {
   configTime(9 * 3600, 0, "ntp.nict.jp", "pool.ntp.org");  // JST(+9時間)
 
@@ -129,9 +125,7 @@ bool syncTime(uint32_t timeoutMs) {
 }
 
 // ---- サーバーとの会話 --------------------------------------------------------
-//
-// HTTP は応答まで1〜2秒かかる。loop() の中で待つと顔の描画も止まり、
-// 「固まった＝壊れた」ように見える。なので別タスクに投げて loop() は回し続ける。
+// 通信は chatWorker（常駐タスク）が担当し、loop() は回し続ける。
 
 char replyBuf[512];
 volatile bool replyFailed  = false;  // 通信に失敗した
@@ -147,7 +141,6 @@ volatile bool speechStarted = false;
 // サーバーが返事と一緒に選んでくれた表情。文字列で来る。
 char emotionBuf[16] = "neutral";
 
-// サーバーの文字列を Avatar の表情に対応づける。
 // 知らない値が来たら neutral にする（サーバー側を直しても焼き直さずに済む）。
 Expression emotionToExpression(const char* name) {
   if (strcmp(name, "happy")  == 0) return Expression::Happy;
@@ -162,15 +155,13 @@ char pendingPrompt[256];             // ワーカーに渡す質問文
 volatile bool requestPending = false;  // ワーカーへの「投げてくれ」の合図
 uint32_t chatStartedMs = 0;            // 問い合わせを始めた時刻（ハング検知用）
 
-// 1往復に「会話の返事(約1秒)＋音声合成(約3秒)＋再生(音声の長さぶん)」が含まれるので、
-// 以前の25秒では足りない。ハングの保険として機能しつつ、正常系を邪魔しない値にする。
+// 1往復＝会話＋音声合成＋再生。ハングの保険なので、正常系を邪魔しない長さにする。
 const uint32_t CHAT_TIMEOUT_MS = 45000;
 
 // 実際に HTTP を投げる部分
 void doChat() {
-  // 15秒。loop() 側の見張り(25秒)より短くしておくこと。
+  // タイムアウトは CHAT_TIMEOUT_MS より短くすること。
   // こちらが先に諦めれば「サーバーにつながらない」と原因が分かる形で失敗できる。
-  // 逆だと常に「返事がこなかった」になり、何が起きたか分からなくなる。
   uint32_t t0 = millis();
   HTTPClient http;
   http.setConnectTimeout(8000);
@@ -212,22 +203,17 @@ void doChat() {
   }
 
   http.end();
-  // chatInFlight はここでは下ろさない。この後の音声再生まで含めて「1往復」なので、
+  // chatInFlight はここでは下ろさない。音声再生まで含めて「1往復」なので、
   // ワーカー側で最後にまとめて下ろす。
 }
 
 // ---- 音声再生 ---------------------------------------------------------------
+// 24kHz/16bit/モノラルの生PCM を、受け取りながら鳴らす（1秒48KB あり全部は載らない）。
 //
-// サーバーが返すのは 24kHz / 16bit / モノラルの生PCM。ヘッダもデコードも無い。
-// ただし1秒で48KBあり、3秒の返事でも146KB。内蔵RAM(260KB程度)に丸ごと載せるのは
-// 危ないので、受け取りながら少しずつ鳴らす。
-//
-// 【重要】playRaw() はデータをコピーせず、渡したポインタを保持する。
+// 【重要】playRaw() はコピーせず、渡したポインタを保持する。
 // 再生が終わる前に書き換えると音が壊れる。
-// キューは1チャンネルにつき2スロットしかないので、バッファを3つ順番に使えば
-// 3周目に戻ってくる頃には必ず再生済みになっている。これが公式推奨の方法。
 
-const size_t   AUDIO_BUFFERS     = 3;
+const size_t   AUDIO_BUFFERS     = 3;      // キューは2スロットなので、3個で回せば安全
 const size_t   AUDIO_SAMPLES     = 2048;   // 1個 4096バイト ≒ 85ミリ秒ぶん
 const uint32_t AUDIO_SAMPLE_RATE = 24000;
 const int      AUDIO_CHANNEL     = 0;      // 効果音と取り合わないよう専用にする
@@ -236,8 +222,7 @@ int16_t audioBuf[AUDIO_BUFFERS][AUDIO_SAMPLES];   // 合計12KB
 
 volatile bool speaking = false;
 
-// 音声合成に失敗したとき用。通信断やサーバー停止で起こりうる。
-// 黙って終わらせず、返事を吹き出しに出して内容だけでも伝える。
+// 音声合成に失敗したら、黙って終わらせず返事を吹き出しに逃がす。
 volatile bool ttsFailed  = false;
 volatile int  ttsFailCode = 0;
 
@@ -339,9 +324,7 @@ void playSpeech(const char* text) {
       speechStarted = true;    // ここが実際に声の出る瞬間。loop() が顔を切り替える
     }
 
-    // 口は「いま鳴っている音」に合わせる。
-    // 積んだ直後にキューへ入っているのは「1つ前」と「今積んだぶん」の2つで、
-    // 実際に鳴っているのは1つ前。そのぶんずらさないと口が音より先に動く。
+    // いま鳴っているのはキューの1つ前のチャンク。ずらさないと口が音より先に動く。
     mouthTarget = amplitudeToMouth(chunkAmp[(bufIdx + AUDIO_BUFFERS - 1) % AUDIO_BUFFERS]);
 
     bufIdx = (bufIdx + 1) % AUDIO_BUFFERS;
@@ -350,7 +333,6 @@ void playSpeech(const char* text) {
   http.end();
 
   // 鳴らし終わるまで待つ。ここで抜けるとバッファを再利用して音が壊れる。
-  // 残りを鳴らしている間も口は動かしたいので、最後のチャンクの音量を維持する。
   while (M5.Speaker.isPlaying(AUDIO_CHANNEL)) {
     vTaskDelay(pdMS_TO_TICKS(10));
   }
@@ -363,11 +345,7 @@ void playSpeech(const char* text) {
 }
 
 // 常駐ワーカー。起動時に1つだけ作り、仕事が来るのを待ち続ける。
-//
-// 以前はタップのたびに xTaskCreate していたが、それだと連打で内蔵RAMが枯れ、
-// 作成に失敗したまま chatInFlight が立ちっぱなしになって固まった。
-// タスクスタックは PSRAM ではなく内蔵RAM(512KB)から取られる点に注意。
-// 組み込みでは「実行時に確保せず、起動時に1回だけ確保する」のが基本。
+// リクエストのたびに xTaskCreate する形にしてはいけない（理由は CLAUDE.md）。
 void chatWorker(void* param) {
   for (;;) {
     if (requestPending) {
@@ -415,23 +393,20 @@ int promptIndex = 0;
 
 void setup() {
   auto cfg = M5.config();
-  cfg.internal_spk = true;       // 内蔵スピーカーを使う（タッチ不調とは無関係と確認済み）
+  cfg.internal_spk = true;
   M5.begin(cfg);                 // CoreS3 を自動判別して画面・タッチ・電源を初期化
 
-  // 音量は 0-255。うるさければ下げる。
-  M5.Speaker.setVolume(80);
+  M5.Speaker.setVolume(80);      // 0-255
 
-  // M5Unified がタッチデバイスを認識できているか。
-  // 0 なら初期化の時点で失敗している＝ソフトの判定以前の問題。
+  // 0 ならソフトの判定以前に、タッチデバイスを認識できていない
   Serial.printf("[touch] enabled=%d\n", (int)M5.Touch.isEnabled());
 
-  // M5.begin() の後に張り直す。CoreS3 の Serial は USB 直結の CDC で、
-  // PC 側がポートを開いていないと write がブロックして本体が固まることがある。
-  // TxTimeout を 0 にすると「聞いてる人がいなければ捨てる」動作になり、止まらない。
+  // M5.begin() の後に張り直す。TxTimeout=0 も必須で、
+  // 消すと PC がポートを開いていないとき loop() ごと固まる（CLAUDE.md 参照）。
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
 
-  M5.Display.setBrightness(120); // 0-255。まぶしければ下げる
+  M5.Display.setBrightness(120); // 0-255
 
   avatar.init();                 // 顔の描画が別スレッドで走り出す
   avatar.setSpeechFont(&fonts::efontJA_16);   // 既定フォントには日本語の字形が無い
@@ -443,13 +418,10 @@ void setup() {
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
     syncTime(10000);
     avatar.setExpression(Expression::Happy);
-    // 吹き出しは1ページ全角8文字。長いとページ送りになり、
-    // 読み終わる前に次のページへ行って中途半端に見える。1ページに収める。
-    startSpeech("話しかけてね");
+    startSpeech("話しかけてね");   // ステータスは1ページ（全角8文字）に収める
 
-    // 起動チャイム。ここで音が出れば、スピーカーのハードは正常と確定できる。
-    // tone(周波数Hz, 長さms) は鳴らし終わるのを待たずに戻るので、
-    // 続けて鳴らすには少し間を空ける必要がある。
+    // 起動チャイム。鳴ればスピーカーのハードは正常と確定できる。
+    // tone() は鳴らし終わるのを待たずに戻るので、続けるには間を空ける。
     Serial.printf("[spk] enabled=%d volume=%d\n",
                   (int)M5.Speaker.isEnabled(), M5.Speaker.getVolume());
     M5.Speaker.tone(784, 120, 1);   // ソ
@@ -463,7 +435,7 @@ void setup() {
     Serial.printf("[wifi] failed. status=%d\n", WiFi.status());
   }
 
-  // 通信用ワーカーを1つだけ立てる。スタック 8192 は HTTPClient に必要な目安。
+  // スタック 8192 は HTTPClient に必要な目安。
   // 戻り値を必ず見ること。失敗に気づかないと、以後ずっと無言で固まる。
   BaseType_t ok = xTaskCreate(chatWorker, "chat", 8192, nullptr, 1, nullptr);
   if (ok != pdPASS) {
@@ -475,11 +447,8 @@ void setup() {
   Serial.println("[boot] ready. tap the screen.");
 }
 
-// タッチが拾えているかを数える。消さないこと。
-// タッチICが固まる不具合が実際に起きており、その切り分けにこの数字が要る。
-// touchSeen  : 指が触れているのをハードが見ている回数（ソフトの判定以前の話）
-// tapEvents  : 「押された瞬間」として認識された回数
-// touchSeen=0 のままならパネルが何も返していない → 完全な電源断で復旧する
+// 【消さないこと】タッチICの固着を切り分けるのに要る（CLAUDE.md 参照）。
+// touchSeen : ハードが指を見ている回数 / tapEvents : 押下として認識した回数
 uint32_t touchSeen = 0;
 uint32_t tapEvents = 0;
 
@@ -488,8 +457,7 @@ void loop() {
 
   updateSpeech();                // セリフを少しずつ進める
 
-  // 口の開き具合を反映する。通信タスクが音量から計算した値をここで渡す。
-  // Avatar 側に自動の口アニメーションは無いので、書いた値がそのまま出る。
+  // 通信タスクが音量から計算した値をそのまま渡す（自動の口アニメは無い）
   avatar.setMouthOpenRatio(mouthTarget);
 
   auto touch = M5.Touch.getDetail();
@@ -499,8 +467,7 @@ void loop() {
   // 画面をタップしたら次の質問を投げる。
   if (touch.wasPressed()) {
     if (WiFi.status() != WL_CONNECTED) {
-      // 起動直後など、まだ繋がっていないうちに触られた場合。
-      // ここで弾かないと「返事がこなかった」と出て、原因が分かりにくい。
+      // ここで弾かないと「返事がこなかった」と出て、原因が分かりにくくなる
       Serial.println("[touch] Wi-Fi未接続なので無視");
       M5.Speaker.tone(220, 150, 1);   // 低い音で「まだだよ」
       avatar.setExpression(Expression::Sleepy);
@@ -516,8 +483,7 @@ void loop() {
     }
   }
 
-  // 保険。万一ワーカーが返ってこなくても、ここで必ず操作可能な状態に戻す。
-  // 無言で固まるのが一番たちが悪いので、原因が何であれ復帰できるようにしておく。
+  // 保険。ワーカーが返ってこなくても、原因が何であれ操作可能な状態に戻す。
   if (chatInFlight && millis() - chatStartedMs > CHAT_TIMEOUT_MS) {
     Serial.println("[chat] タイムアウト。強制的に復帰する");
     chatInFlight = false;
@@ -526,11 +492,8 @@ void loop() {
     startSpeech("返事がこなかった");
   }
 
-  // 声が出た瞬間に、表情を変えて「んーと」を消す。
-  //
-  // 返事の文字が届いた時点（約1秒）でやると、そこから発声（約4秒）までの間、
-  // 表情だけ先に変わって黙っている状態になり、ちぐはぐに見える。
-  // 音・口・表情の変化を同じ瞬間に揃えるため、発声開始まで待つ。
+  // 声が出た瞬間に表情を変えて「んーと」を消す。
+  // 返事が届いた時点でやると、発声までの数秒が「表情だけ変わって黙っている」状態になる。
   if (speechStarted) {
     speechStarted = false;
     avatar.setExpression(emotionToExpression(emotionBuf));
@@ -543,8 +506,7 @@ void loop() {
     startSpeech("サーバーがないよ");
   }
 
-  // 声が出せなかったときは、せめて内容を読めるようにする。
-  // 無言で終わると壊れたようにしか見えないため。
+  // 声が出せなかったときは、せめて内容を読めるようにする
   if (ttsFailed) {
     ttsFailed = false;
     Serial.printf("[tts] 声にできなかった(%d)ので吹き出しに出す\n", ttsFailCode);
@@ -552,8 +514,7 @@ void loop() {
     startSpeech(replyBuf);
   }
 
-  // 喋り終わったら素の顔に戻す。
-  // 表情は返事の内容に合わせて変えているが、いつまでも残すと不自然なため。
+  // 喋り終わったら素の顔に戻す（表情を残したままだと不自然なため）
   static bool wasSpeaking = false;
   if (wasSpeaking && !speaking) {
     avatar.setExpression(Expression::Neutral);
@@ -561,11 +522,10 @@ void loop() {
   wasSpeaking = speaking;
 
   // CoreS3 は起動直後のログを取りこぼすので、定期的に状態を出しておく。
+  // internal= は内蔵RAMの空き。getFreeHeap() は PSRAM を含むので当てにならない。
   static uint32_t lastBeatMs = 0;
   if (millis() - lastBeatMs > 5000) {
     lastBeatMs = millis();
-    // getFreeHeap() は PSRAM を含むので当てにならない。
-    // タスクスタックは内蔵RAMからしか取れないので、そちらを分けて見る。
     Serial.printf("[beat] wifi=%d rssi=%d internal=%u touchSeen=%lu taps=%lu inflight=%d\n",
                   WiFi.status(), WiFi.RSSI(),
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
