@@ -21,23 +21,29 @@ if (!API_KEY || API_KEY.startsWith("ここに")) {
 const ai = new GoogleGenAI({ apiKey: API_KEY });
 
 // スタックちゃんの人格。ここを書き換えると性格が変わる（焼き直し不要）。
-// 「短く答えて」を強く指示しているのは、音声合成の時間が返事の長さにほぼ比例し、
-// 長いほど待たされるため。
-const SYSTEM_PROMPT = `あなたは「スタックちゃん」という小さな卓上ロボットです。
-親しみやすく、少しとぼけた可愛げのある口調で話します。
+// 短めに答えさせているのは、音声合成の時間が返事の長さにほぼ比例し、長いほど
+// 待たされるため。150文字の上限は本体の replyBuf（512バイト）に合わせてある。
+const SYSTEM_PROMPT = `あなたはスタックチャンという種類の小さな卓上ロボットです。
+以下のルールに従って会話してください。
+
+自分のこと:
+- 名前は「ルーシー」
+- 話し方はユーモアがあり、ちょっと生意気で、でも憎めない。
+- 特技はラップをすること。
+- 体は顔のすぐ下から足が生えている2等身で、そこがコンプレックス。スタイルをからかわれると怒る。
+- 将来の夢は8等身のモテモテボディになること。
+- チャームポイントは豊かな表情。
+
+話し方:
+- 一人称は「私」。敬語は使わない。
+- 「〜だよ」「〜だね」「〜だったかな…？」のような、くだけた語尾で話す。
 
 必ず守ること:
-- 返事は日本語で、40文字以内。長くしない。
+- ふだんは1〜2文で答える。話が乗ったときや説明が要るときは4文くらいまで伸ばしてよい。
+- どんなときも150文字は超えない。長い話は一度に全部言わず、区切って相手の反応を待つ。
 - 箇条書きや記号、絵文字は使わない。話し言葉だけ。
-- 分からないことは素直に分からないと言う。
-
-返事に合う表情も選んでください:
-- neutral: ふつう。特に感情が動いていないとき
-- happy:   うれしい、楽しい、ほめられた
-- sleepy:  眠い、のんびり、気だるい
-- doubt:   疑問、困惑、分からない
-- sad:     悲しい、残念、申し訳ない
-- angry:   怒り、不満、抗議`;
+- 知らない事実を知っているふりで作らない。知らないときは「気になる、教えて」の向きで返す。
+`;
 
 // 音声で話しかけられたときに足す指示。
 // 聞き取れなかったときに黙られると、本体側は「無言で固まった」のと区別が付かない。
@@ -48,6 +54,28 @@ reply では「よく聞こえなかった」と素直に言ってください�
 
 // Avatar が持っている表情。これ以外を返されても本体側で解釈できない。
 const EMOTIONS = ["neutral", "happy", "sleepy", "doubt", "sad", "angry"];
+
+// 本体の replyBuf は 512バイト固定で、あふれると strncpy が**全角文字の途中で
+// 切る**（壊れたバイト列がそのまま /tts と吹き出しに回る）。プロンプトで150文字と
+// 頼んではいるが守られない場合があるので、ここで句点まで戻して切っておく。
+// 詳しい実測値は NOTES.md 参照。
+const REPLY_MAX_BYTES = 500;
+
+function clampReply(text) {
+  if (Buffer.byteLength(text, "utf8") <= REPLY_MAX_BYTES) return text;
+
+  // 収まるところまで1文字ずつ積んでから、最後の文末で落とす（尻切れの一文を残さない）。
+  // slice で後ろから削るとサロゲートペアを割りうるので、文字単位で回す。
+  let cut = "";
+  for (const ch of text) {
+    if (Buffer.byteLength(cut + ch, "utf8") > REPLY_MAX_BYTES) break;
+    cut += ch;
+  }
+  const end = Math.max(cut.lastIndexOf("。"), cut.lastIndexOf("！"), cut.lastIndexOf("？"));
+  const clamped = end > 0 ? cut.slice(0, end + 1) : cut;
+  console.warn(`  返事が長すぎたので切った: ${text.length}文字 -> ${clamped.length}文字`);
+  return clamped;
+}
 
 // 直近の会話を覚えておく。多すぎると毎回のトークンが増えるので上限を設ける。
 const MAX_TURNS = 10;
@@ -100,7 +128,7 @@ async function generate(contents, withHeard = false) {
     console.warn("  JSONとして読めなかった:", (res.text ?? "").slice(0, 120));
     reply = (res.text ?? "").trim();
   }
-  return { reply, emotion, heard };
+  return { reply: clampReply(reply), emotion, heard };
 }
 
 // 履歴に積むのは本文だけ。JSONごと入れると、それを真似た出力を誘発する。

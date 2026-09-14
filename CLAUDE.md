@@ -135,6 +135,9 @@ arduino-esp32 2.0.17 止まりで、StackChan-BSP が要求する ESP-IDF 5.x �
 `emotion` は Avatar の6種類 `neutral/happy/sleepy/doubt/sad/angry` に対応し、
 本体側は知らない値を `Neutral` に落とす。**サーバーを直しても焼き直さずに済むようにするため。**
 
+**返事の長さは本体の `replyBuf`（512バイト）が上限。** あふれると全角文字の途中で
+切れるので、サーバー側で500バイトまで句点で切っている（`clampReply()`）。
+
 表情の切り替えは「返事が届いた時点」ではなく **`speechStarted`（実際に声が出た瞬間）** で行う。
 音・口・表情を同じ瞬間に揃えるため。
 
