@@ -1,119 +1,26 @@
-// スタックちゃんの頭脳。
-// ESP32 から来たテキストを Gemini に投げて、返事を返すだけの小さなサーバー。
+// スタックちゃんの中継サーバー。
+// ESP32 から来た音声を Gemini に渡し、返事と合成音声を返すだけ。
+// 人格・モデル・会話そのものは brain.js にある。
 //
 // 起動:  npm start        （内部で node --env-file=.env server.js）
 // 確認:  curl http://localhost:3000/health
+// 人格を試す: npm run chat （サーバーも実機も要らない）
 
 import { createServer } from "node:http";
-import { GoogleGenAI } from "@google/genai";
+import {
+  MODEL, TTS_MODEL, TTS_VOICE, TTS_SAMPLE_RATE,
+  askVoice, synthesize, resetHistory, historyLength,
+} from "./brain.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
-const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
-const API_KEY = process.env.GEMINI_API_KEY;
-
-// 音声合成。出力は 24kHz / 16bit / モノラルの生PCM（audio/l16）。
-const TTS_MODEL = process.env.TTS_MODEL ?? "gemini-3.1-flash-tts-preview";
-const TTS_VOICE = process.env.TTS_VOICE ?? "Kore";
-const TTS_SAMPLE_RATE = 24000;
 
 // 1秒あたり48KBある。長い音声は本体のメモリを圧迫するので上限を設ける。
 // 10秒ぶん = 約480KB。
 const TTS_MAX_BYTES = 480000;
 
-if (!API_KEY || API_KEY.startsWith("ここに")) {
-  console.error("GEMINI_API_KEY が設定されていません。server/.env を確認してください。");
-  process.exit(1);
-}
-
-const ai = new GoogleGenAI({ apiKey: API_KEY });
-
-// スタックちゃんの人格。ここを書き換えると性格が変わる（焼き直し不要）。
-// 「短く答えて」を強く指示しているのは、音声合成の時間が返事の長さにほぼ比例し、
-// 長いほど待たされるため。
-const SYSTEM_PROMPT = `あなたは「スタックちゃん」という小さな卓上ロボットです。
-親しみやすく、少しとぼけた可愛げのある口調で話します。
-
-必ず守ること:
-- 返事は日本語で、40文字以内。長くしない。
-- 箇条書きや記号、絵文字は使わない。話し言葉だけ。
-- 分からないことは素直に分からないと言う。
-
-返事に合う表情も選んでください:
-- neutral: ふつう。特に感情が動いていないとき
-- happy:   うれしい、楽しい、ほめられた
-- sleepy:  眠い、のんびり、気だるい
-- doubt:   疑問、困惑、分からない
-- sad:     悲しい、残念、申し訳ない
-- angry:   怒り、不満、抗議`;
-
-// 直近の会話を覚えておく。多すぎると毎回のトークンが増えるので上限を設ける。
-const MAX_TURNS = 10;
-let history = [];
-
-// Avatar が持っている表情。これ以外を返されても本体側で解釈できない。
-const EMOTIONS = ["neutral", "happy", "sleepy", "doubt", "sad", "angry"];
-
-async function ask(userText) {
-  history.push({ role: "user", parts: [{ text: userText }] });
-  if (history.length > MAX_TURNS * 2) {
-    history = history.slice(-MAX_TURNS * 2);
-  }
-
-  // 返事と表情を1回の呼び出しで両方返させる。スキーマを渡せば形は保証される。
-  const res = await ai.models.generateContent({
-    model: MODEL,
-    contents: history,
-    config: {
-      systemInstruction: SYSTEM_PROMPT,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: "OBJECT",
-        properties: {
-          reply:   { type: "STRING", description: "スタックちゃんの返事" },
-          emotion: { type: "STRING", enum: EMOTIONS, description: "返事に合う表情" },
-        },
-        required: ["reply", "emotion"],
-      },
-    },
-  });
-
-  let reply = "";
-  let emotion = "neutral";
-  try {
-    const parsed = JSON.parse(res.text ?? "{}");
-    reply = String(parsed.reply ?? "").trim();
-    if (EMOTIONS.includes(parsed.emotion)) emotion = parsed.emotion;
-  } catch (err) {
-    // スキーマを渡しているので通常ここには来ないが、来ても会話は止めない
-    console.warn("  JSONとして読めなかった:", (res.text ?? "").slice(0, 120));
-    reply = (res.text ?? "").trim();
-  }
-
-  // 履歴に積むのは返事の本文だけ。JSONごと入れると、それを真似た出力を誘発する。
-  history.push({ role: "model", parts: [{ text: reply }] });
-  return { reply, emotion };
-}
-
-// テキストを音声(生PCM)に変換する。
-async function synthesize(text) {
-  const res = await ai.models.generateContent({
-    model: TTS_MODEL,
-    contents: [{ parts: [{ text }] }],
-    config: {
-      responseModalities: ["AUDIO"],
-      speechConfig: {
-        voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE } },
-      },
-    },
-  });
-
-  const parts = res.candidates?.[0]?.content?.parts ?? [];
-  const audio = parts.find((p) => p.inlineData)?.inlineData;
-  if (!audio?.data) {
-    throw new Error("音声が返ってこなかった");
-  }
-  return Buffer.from(audio.data, "base64");
-}
+// 話しかけられた音声の受け口。16kHz/16bit/モノラルなら1秒32KB。
+// 64秒ぶん。本体の上限(30秒)に対して余裕を持たせてある。
+const VOICE_MAX_BYTES = 2 * 1024 * 1024;
 
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
@@ -124,22 +31,42 @@ function sendJson(res, status, body) {
   res.end(payload);
 }
 
-function readBody(req) {
+// 生のバイト列をそのまま受け取る。
+function readRawBody(req, maxBytes) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (c) => {
       size += c.length;
-      if (size > 64 * 1024) {          // 念のため上限
-        reject(new Error("body too large"));
+      if (size > maxBytes) {
+        reject(new Error(`body too large (> ${maxBytes})`));
         req.destroy();
         return;
       }
       chunks.push(c);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+function readJsonBody(req) {
+  return readRawBody(req, 64 * 1024).then((buf) => buf.toString("utf8"));
+}
+
+// 音の大きさを見る。小さすぎ（平均が数百以下）や割れ（振り切れが多い）の判断に使う。
+function analyzePcm(pcm) {
+  const samples = Math.floor(pcm.length / 2);
+  let peak = 0;
+  let sum = 0;
+  let clipped = 0;
+  for (let i = 0; i < samples; i++) {
+    const v = Math.abs(pcm.readInt16LE(i * 2));
+    if (v > peak) peak = v;
+    if (v > 32000) clipped++;
+    sum += v;
+  }
+  return { samples, peak, mean: Math.round(sum / (samples || 1)), clipped };
 }
 
 const server = createServer(async (req, res) => {
@@ -148,12 +75,12 @@ const server = createServer(async (req, res) => {
 
   // 疎通確認用。ESP32 から繋がるかをまずこれで試す。
   if (req.method === "GET" && url.pathname === "/health") {
-    return sendJson(res, 200, { ok: true, model: MODEL, turns: history.length });
+    return sendJson(res, 200, { ok: true, model: MODEL, turns: historyLength() });
   }
 
   // 会話履歴をリセット
   if (req.method === "POST" && url.pathname === "/reset") {
-    history = [];
+    resetHistory();
     console.log("履歴をリセットしました");
     return sendJson(res, 200, { ok: true });
   }
@@ -161,7 +88,7 @@ const server = createServer(async (req, res) => {
   // テキストを音声にして返す。本文は JSON ではなく生の PCM バイト列。
   if (req.method === "POST" && url.pathname === "/tts") {
     try {
-      const raw = await readBody(req);
+      const raw = await readJsonBody(req);
       const { text } = JSON.parse(raw || "{}");
       if (!text) return sendJson(res, 400, { error: "text がありません" });
 
@@ -192,22 +119,33 @@ const server = createServer(async (req, res) => {
     }
   }
 
-  if (req.method === "POST" && url.pathname === "/chat") {
+  // 音声で話しかけられたとき。本文は JSON ではなく生の PCM バイト列。
+  if (req.method === "POST" && url.pathname === "/chat-voice") {
     try {
-      const raw = await readBody(req);
-      const { text } = JSON.parse(raw || "{}");
-      if (!text) return sendJson(res, 400, { error: "text がありません" });
+      const pcm = await readRawBody(req, VOICE_MAX_BYTES);
+      const sampleRate = Number(req.headers["x-sample-rate"] ?? 16000);
+      if (pcm.length < 2) return sendJson(res, 400, { error: "音声データがありません" });
 
-      console.log(`  なんて言われた: ${text}`);
+      // 聞き取れないときに、マイクの問題かどうかを判断する材料としてログに出す
+      const { samples, peak, mean, clipped } = analyzePcm(pcm);
+      console.log(
+        `  音声で受信  : ${(samples / sampleRate).toFixed(1)}秒 ${sampleRate}Hz  ` +
+        `ピーク=${peak} 平均=${mean} 振り切れ=${clipped}`
+      );
+      if (peak < 2000) console.warn("  → 小さすぎる。マイクの増幅(magnification)を上げる");
+      if (clipped > samples * 0.01) console.warn("  → 割れている。増幅を下げる");
+
       const started = Date.now();
-      const { reply, emotion } = await ask(text);
+      const { reply, emotion, heard } = await askVoice(pcm, sampleRate);
+      console.log(`  なんて言われた: ${heard || "(聞き取れなかった)"}`);
       console.log(`  なんて答えた  : ${reply}`);
       console.log(`  どんな顔で    : ${emotion}  (${Date.now() - started}ms)`);
 
-      return sendJson(res, 200, { reply, emotion });
+      return sendJson(res, 200, { reply, emotion, heard });
     } catch (err) {
-      console.error("  エラー:", err.message);
-      return sendJson(res, 500, { error: String(err.message) });
+      const msg = String(err.message ?? err);
+      console.error("  音声チャットエラー:", msg.slice(0, 300));
+      return sendJson(res, 500, { error: msg.slice(0, 300) });
     }
   }
 

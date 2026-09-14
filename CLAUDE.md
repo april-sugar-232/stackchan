@@ -11,9 +11,11 @@ M5Stack CoreS3 上で動く「スタックチャン」（卓上ロボット）�
 
 ```
 スタックちゃん ──HTTP──▶ server/ (Node.js, PC上) ──▶ Gemini API
-(M5Stack CoreS3)          /chat  → 返事テキスト + 表情
-                          /tts   → 24kHz/16bit/mono の生PCM
+(M5Stack CoreS3)     /chat-voice → 録音した声を送る。返事 + 表情 + 聞き取り内容
+                     /tts        → 24kHz/16bit/mono の生PCM
 ```
+
+音声認識は挟まない。**Gemini が音声を直接聞ける**ので「音声 → LLM」の1段で済む。
 
 APIキーはサーバー側にのみ置き、ファームには埋め込まない。
 
@@ -49,7 +51,12 @@ python tools/readserial.py 30         # COMポートを30秒読む
 ```bash
 cd server && npm start                # node --env-file=.env server.js
 curl http://localhost:3000/health     # 疎通確認
+
+npm run chat                          # 文字で話しかけて人格・モデルを試す（対話）
+npm run chat -- こんにちは             # 1回だけ聞いて終わる
 ```
+
+**`npm run chat` は実機もサーバーも要らない。** 人格をいじったらまずこれで確かめる。
 
 **スタックちゃんより先にサーバーを起動しておくこと。**
 
@@ -63,13 +70,16 @@ curl http://localhost:3000/health     # 疎通確認
 | `server/.env` | `GEMINI_API_KEY` / `GEMINI_MODEL` / `TTS_MODEL` / `TTS_VOICE` | 除外。雛形は `.example` |
 
 **PC の LAN IP が変われば `secrets.h` の `SERVER_URL` を直して焼き直しが要る。**
-逆に、人格（`SYSTEM_PROMPT`）・モデル・声の変更は**サーバー再起動だけで済み、焼き直し不要**。
+逆に、人格（`brain.js` の `SYSTEM_PROMPT`）・モデル・声の変更は
+**サーバー再起動だけで済み、焼き直し不要**。
 
 ## 構成
 
-- `src/main.cpp` — 本体のすべて。約580行の単一ファイル
+- `src/main.cpp` — 本体のすべて。約570行の単一ファイル
 - `src/servo_test.cpp` — サーボ単体の動作確認。`servo-test` 環境でのみビルドされる
-- `server/server.js` — 中継サーバー。依存は `@google/genai` のみ、フレームワーク無し
+- `server/brain.js` — 人格・モデル・会話・音声合成。**Gemini とのやり取りはここに閉じている**
+- `server/server.js` — HTTP の中継のみ。依存は `@google/genai` だけでフレームワーク無し
+- `server/chat.js` — 文字で話しかけて人格を試す CLI（`npm run chat`）
 - `fix_esptool.py` — ビルド後スクリプト。`esptool.exe` を `python -m esptool` に差し替える
 - `NOTES.md` — 環境・ハマりどころ・実測値。**作業前に読む価値がある**
 - `TODO.md` — 残作業のリスト
@@ -87,10 +97,13 @@ arduino-esp32 2.0.17 止まりで、StackChan-BSP が要求する ESP-IDF 5.x �
 - **ワーカーは `setup()` で1つだけ作る。** リクエストごとに `xTaskCreate` する実装は連打で固まった。
   タスクスタックは PSRAM ではなく内蔵RAM（約512KB）から取られる。
 - 両者のやり取りは `volatile` なフラグ（`requestPending` / `chatInFlight` / `speechStarted` /
-  `ttsFailed` / `mouthTarget`）のみ。ロックは使っていない。
-- 「1往復」は **会話 + 音声合成 + 再生の完了まで**。`chatInFlight` はその間ずっと立つ。
-- `loop()` 側に `CHAT_TIMEOUT_MS`(45秒) の見張りがある。**無言で固まるのが最悪なので、
+  `ttsFailed` / `micActive` / `heardNothing` / `mouthTarget`）のみ。ロックは使っていない。
+- 「1往復」は **録音 + 会話 + 音声合成 + 再生の完了まで**。`chatInFlight` はその間ずっと立つ。
+- `loop()` 側に `CHAT_TIMEOUT_MS`(120秒) の見張りがある。**無言で固まるのが最悪なので、
   何が起きても操作可能な状態へ戻す。** HTTP 個別のタイムアウトはこれより短くしてある。
+  **個別の合計より短くしないこと。** 短いと正常に動いている途中で割り込んでしまう。
+- **吹き出しのバッファを触るのは `loop()` だけ。** ワーカーはフラグを立てるだけにして、
+  描くのは `loop()` に寄せてある（2つのタスクから `speechBuf` を書くと壊れるため）。
 
 ### 音声再生
 
@@ -102,9 +115,23 @@ arduino-esp32 2.0.17 止まりで、StackChan-BSP が要求する ESP-IDF 5.x �
 - 口パクは同じバッファの振幅から計算し、`mouthTarget` 経由で `loop()` が Avatar に渡す。
   実際に鳴っているのは1つ前のチャンクなので、**1つずらして参照している**。
 
+### 音声入力
+
+タップで録音を始め、**喋り終わり（1.5秒の無音）で自動的に打ち切る**。上限は30秒。
+
+- 録音バッファ（16kHz/16bit/モノラル、最大960KB）は **PSRAM から取る**。内蔵RAMには入らない。
+- **0.1秒ずつに区切って積む。** キューは2スロットで消費側と生産側が別スロットを触るため、
+  積み続けるかぎり繋ぎ目は空かない。`record()` が戻った時点で**2つ前のチャンクは録り終わって
+  いる**ので、それを見て無音を判定している。
+- **しきい値は固定値にしない。** 最初の0.5秒で測った暗騒音から毎回決める。
+  部屋の静かさが違っても効くようにするため。
+- **喋り出しを拾えなければサーバーに投げない**（待ち時間とAPI代が無駄になる）。
+- サーバーは返事と一緒に `heard`（聞き取った内容）を返す。**マイクの問題か受け答えの問題かを
+  切り分けるのに要る**ので、消さない。
+
 ### 表情
 
-サーバーが `/chat` で `{reply, emotion}` を返す（Gemini の `responseSchema` で形を保証）。
+サーバーが `/chat-voice` で `{reply, emotion, heard}` を返す（Gemini の `responseSchema` で形を保証）。
 `emotion` は Avatar の6種類 `neutral/happy/sleepy/doubt/sad/angry` に対応し、
 本体側は知らない値を `Neutral` に落とす。**サーバーを直しても焼き直さずに済むようにするため。**
 
@@ -135,6 +162,10 @@ arduino-esp32 2.0.17 止まりで、StackChan-BSP が要求する ESP-IDF 5.x �
   （USBを抜き、左側面ボタンを6秒長押し、10秒待って挿し直す。内蔵バッテリーがあるため）。
 - **`ESP.getFreeHeap()` だけ見ても不十分。** PSRAM を含むため当てにならない。
   `heap_caps_get_free_size(MALLOC_CAP_INTERNAL)` も併せて見る。
+- **マイクとスピーカーは同時に使えない。** 同じ I2S ポート(`I2S_NUM_1`)と同じピンを共有していて、
+  `M5.Mic.begin()` はスピーカーが動いていても黙って I2S を奪う。
+  `M5.Speaker.end()` ↔ `M5.Mic.begin()` で明示的に切り替えること。
+  **録音中は効果音を鳴らせない**ので、合図音は `end()` の前に鳴らし切る（NOTES.md 参照）。
 - 自作の型に **`Face` という名前を使わない**。`m5avatar::Face` と衝突して ambiguous になる。
 - **NTP は飾りではない。** HTTPS の証明書検証に時刻を使うので、狂うと
   「Wi-Fi は繋がるのに API だけ失敗する」という症状になる。

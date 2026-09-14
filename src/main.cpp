@@ -1,5 +1,6 @@
 // スタックちゃん / M5Stack CoreS3
-// 画面をタップすると、サーバー経由で Gemini に話しかけて返事を吹き出しに出す。
+// 画面をタップして話しかけると、サーバー経由で Gemini が声のまま聞き取り、
+// 表情つきの返事を声で返す。
 
 #include <M5Unified.h>
 #include <Avatar.h>
@@ -151,32 +152,157 @@ Expression emotionToExpression(const char* name) {
   return Expression::Neutral;
 }
 
-char pendingPrompt[256];             // ワーカーに渡す質問文
-volatile bool requestPending = false;  // ワーカーへの「投げてくれ」の合図
-uint32_t chatStartedMs = 0;            // 問い合わせを始めた時刻（ハング検知用）
+volatile bool requestPending = false;  // ワーカーへの「録って投げてくれ」の合図
+uint32_t chatStartedMs = 0;            // 1往復を始めた時刻（ハング検知用）
 
-// 1往復＝会話＋音声合成＋再生。ハングの保険なので、正常系を邪魔しない長さにする。
-const uint32_t CHAT_TIMEOUT_MS = 45000;
+// 1往復＝録音（最大30秒）＋送信＋会話＋音声合成＋再生。
+// ハングの保険なので、個別のHTTPタイムアウトの合計より長く取る。
+// ここが先に切れると、正常に動いている途中で割り込んでしまう。
+const uint32_t CHAT_TIMEOUT_MS = 120000;
 
-// 実際に HTTP を投げる部分
-void doChat() {
+// ---- 音の大きさ --------------------------------------------------------------
+// 録音では喋り終わりの判定に、再生では口の開き具合に使う。
+
+// 平均音量を求める。全サンプル見る必要はないので4つおきに拾う。
+float chunkAmplitude(const int16_t* samples, size_t count) {
+  if (count == 0) return 0.0f;
+  uint32_t sum = 0;
+  size_t   n   = 0;
+  for (size_t i = 0; i < count; i += 4) {
+    int32_t v = samples[i];          // int16 のまま負を反転すると -32768 で溢れる
+    sum += (v < 0) ? -v : v;
+    n++;
+  }
+  return (n > 0) ? (float)sum / (float)n : 0.0f;
+}
+
+// ---- マイク -----------------------------------------------------------------
+// 【重要】マイクとスピーカーは同じI2Sポートを共有していて同時に使えない。
+// 録音の前後で必ず付け替える（CLAUDE.md 参照）。
+
+const uint32_t MIC_SAMPLE_RATE = 16000;   // Gemini に渡す音声のサンプリングレート
+
+// 上限。ふつうは喋り終わりで打ち切られるので、ここまで録るのは無言で粘ったときだけ。
+const uint32_t RECORD_SECONDS  = 30;
+const size_t   RECORD_SAMPLES  = MIC_SAMPLE_RATE * RECORD_SECONDS;
+
+// 1秒32KB、30秒で960KB。内蔵RAMには入らないので PSRAM に置く（8MBあるので余裕）。
+int16_t* recBuf = nullptr;
+
+volatile bool micActive    = false;   // 録音中。この間スピーカーは使えない
+volatile bool heardNothing = false;   // 何も聞こえなかった（API は叩いていない）
+
+// 0.1秒ずつに区切って積む。
+//
+// キューは2スロットあり、消費側と生産側は別のスロットを触るので、片方を録音している
+// 最中にもう片方を積める。積み続けるかぎり繋ぎ目は空かない。
+// さらに record() は空きが出るまで待つので、戻ってきた時点で2つ前のチャンクは
+// 録り終わっている。これを使って「もう喋り終わったか」を判断する。
+const size_t CHUNK_SAMPLES = MIC_SAMPLE_RATE / 10;
+const size_t MAX_CHUNKS    = RECORD_SECONDS * 10;
+
+const int FLOOR_CHUNKS     = 5;    // 最初の0.5秒を暗騒音として測る
+const int SILENCE_CHUNKS   = 15;   // 1.5秒 静かなら喋り終わったとみなす
+const int NO_SPEECH_CHUNKS = 40;   // 4秒 待って何も来なければ諦める
+
+// 喋り終わり（または上限）まで録る。録れたサンプル数を返す。0 は使える音が無かった。
+size_t recordVoice() {
+  // 効果音を鳴らし切ってから付け替える。録音中は鳴らせない。
+  while (M5.Speaker.isPlaying()) { vTaskDelay(pdMS_TO_TICKS(5)); }
+
+  micActive = true;
+  M5.Speaker.end();
+  M5.Mic.begin();
+
+  uint32_t t0 = millis();
+  size_t   queued      = 0;
+  bool     heardSpeech = false;
+  int      silentRun   = 0;
+  int32_t  floorSum    = 0;
+  int32_t  speechLevel = 0;     // これを超えたら「喋り出した」
+  int32_t  silenceLevel = 0;    // これを下回ったら「静か」
+  int32_t  loudest     = 0;
+  const char* why = "じかんいっぱい";
+
+  while (queued < MAX_CHUNKS) {
+    if (!M5.Mic.record(recBuf + queued * CHUNK_SAMPLES, CHUNK_SAMPLES, MIC_SAMPLE_RATE)) {
+      Serial.println("[mic] record() が受け付けられなかった");
+      why = "録音できない";
+      break;
+    }
+    queued++;
+
+    if (queued < 3) continue;            // まだ録り終わったチャンクが無い
+    size_t idx = queued - 3;             // ここは確実に録り終わっている
+    int32_t level = (int32_t)chunkAmplitude(recBuf + idx * CHUNK_SAMPLES, CHUNK_SAMPLES);
+    if (level > loudest) loudest = level;
+
+    // しきい値は固定値にせず、最初の0.5秒で測った暗騒音から決める。
+    // 静かな部屋とうるさい部屋で同じ数字は使えないため。
+    if (idx < (size_t)FLOOR_CHUNKS) {
+      floorSum += level;
+      if (idx == (size_t)FLOOR_CHUNKS - 1) {
+        int32_t noiseFloor = floorSum / FLOOR_CHUNKS;
+        speechLevel  = noiseFloor * 4 + 150;
+        silenceLevel = noiseFloor * 2 + 60;
+        Serial.printf("[mic] 暗騒音=%ld しゃべり出し>%ld 無音<%ld\n",
+                      (long)noiseFloor, (long)speechLevel, (long)silenceLevel);
+      }
+      continue;
+    }
+
+    if (!heardSpeech) {
+      if (level > speechLevel) {
+        heardSpeech = true;
+        Serial.printf("[mic] しゃべり出しを検知 (%.1f秒)\n", idx / 10.0f);
+      } else if (idx >= (size_t)NO_SPEECH_CHUNKS) {
+        why = "なにも聞こえない";
+        break;
+      }
+    } else {
+      silentRun = (level < silenceLevel) ? silentRun + 1 : 0;
+      if (silentRun >= SILENCE_CHUNKS) {
+        why = "しゃべり終わった";
+        break;
+      }
+    }
+  }
+
+  // 積んだぶんが録り終わるまで待つ。待たずに end() すると最後が欠ける。
+  while (M5.Mic.isRecording()) { vTaskDelay(pdMS_TO_TICKS(5)); }
+
+  // 録り終わってからスピーカーに戻す。逆順にすると I2S を奪われて録音が壊れる。
+  M5.Mic.end();
+  M5.Speaker.begin();
+  micActive = false;
+
+  size_t recorded = queued * CHUNK_SAMPLES;
+  Serial.printf("[mic] 録音おわり %s %.1f秒 いちばん大きい音=%ld (%lums)\n",
+                why, recorded / (float)MIC_SAMPLE_RATE, (long)loudest,
+                (unsigned long)(millis() - t0));
+
+  // 喋り出しを検知できていなければ送らない。
+  // 無音を投げても「聞こえなかった」が返るだけで、待ち時間と API 代が無駄になる。
+  return heardSpeech ? recorded : 0;
+}
+
+// 録った音声をそのままサーバーへ送り、返事をもらう。
+// 音声認識は挟まない（Gemini が音声を直接聞ける）。
+void doChatVoice(size_t samples) {
   // タイムアウトは CHAT_TIMEOUT_MS より短くすること。
   // こちらが先に諦めれば「サーバーにつながらない」と原因が分かる形で失敗できる。
   uint32_t t0 = millis();
   HTTPClient http;
   http.setConnectTimeout(8000);
-  http.setTimeout(15000);
-  http.begin(String(SERVER_URL) + "/chat");
-  http.addHeader("Content-Type", "application/json");
+  http.setTimeout(45000);          // 最大960KB 送ってから返事を待つので長めに取る
+  http.begin(String(SERVER_URL) + "/chat-voice");
+  http.addHeader("Content-Type", "application/octet-stream");
+  http.addHeader("X-Sample-Rate", String(MIC_SAMPLE_RATE));
 
-  JsonDocument reqDoc;
-  reqDoc["text"] = pendingPrompt;
-  String body;
-  serializeJson(reqDoc, body);
-
-  int code = http.POST(body);
-  Serial.printf("[chat] POST -> %d (%lums, rssi=%d)\n",
-                code, (unsigned long)(millis() - t0), WiFi.RSSI());
+  int code = http.POST((uint8_t*)recBuf, samples * sizeof(int16_t));
+  Serial.printf("[chat] POST -> %d  %.1f秒ぶん (%lums, rssi=%d)\n",
+                code, samples / (float)MIC_SAMPLE_RATE,
+                (unsigned long)(millis() - t0), WiFi.RSSI());
 
   if (code == 200) {
     String payload = http.getString();
@@ -194,6 +320,9 @@ void doChat() {
       strncpy(emotionBuf, emotion, sizeof(emotionBuf) - 1);
       emotionBuf[sizeof(emotionBuf) - 1] = '\0';
 
+      // 何と聞こえたか。うまく会話できないときに、マイクの問題か
+      // 受け答えの問題かを切り分けるのに要る。
+      Serial.printf("[chat] heard: %s\n", resDoc["heard"] | "(聞き取れなかった)");
       Serial.printf("[chat] reply: %s  (%s)\n", replyBuf, emotionBuf);
       replyReady2speak = true;
     }
@@ -231,19 +360,6 @@ volatile float mouthTarget = 0.0f;
 
 // この音量で口を全開にする。声が小さくて口が動かないなら下げる。
 const float MOUTH_FULL_OPEN_AMP = 6000.0f;
-
-// 1チャンク内の平均音量を求める。全サンプル見る必要はないので4つおきに拾う。
-float chunkAmplitude(const int16_t* samples, size_t count) {
-  if (count == 0) return 0.0f;
-  uint32_t sum = 0;
-  size_t   n   = 0;
-  for (size_t i = 0; i < count; i += 4) {
-    int32_t v = samples[i];          // int16 のまま負を反転すると -32768 で溢れる
-    sum += (v < 0) ? -v : v;
-    n++;
-  }
-  return (n > 0) ? (float)sum / (float)n : 0.0f;
-}
 
 float amplitudeToMouth(float meanAbs) {
   float r = meanAbs / MOUTH_FULL_OPEN_AMP;
@@ -351,7 +467,13 @@ void chatWorker(void* param) {
     if (requestPending) {
       requestPending = false;
 
-      doChat();                    // 文字の返事をもらう（吹き出しはここで出る）
+      // まず聞く（この間スピーカーは止まる）。喋り終われば上限を待たずに切り上げる。
+      size_t samples = recordVoice();
+      if (samples > 0) {
+        doChatVoice(samples);      // 音声を送って返事をもらう
+      } else {
+        heardNothing = true;       // 黙って終わらせない。loop() が吹き出しに出す
+      }
 
       if (replyReady2speak) {      // 返事が取れていれば、続けて声にする
         replyReady2speak = false;
@@ -364,36 +486,24 @@ void chatWorker(void* param) {
   }
 }
 
-void askServer(const char* prompt) {
+// 「録音して話しかける」1往復を始める。実際の仕事はワーカーがやる。
+void startVoiceTurn() {
   if (chatInFlight) return;
-
-  strncpy(pendingPrompt, prompt, sizeof(pendingPrompt) - 1);
-  pendingPrompt[sizeof(pendingPrompt) - 1] = '\0';
 
   replyFailed = false;
   speechStarted = false;
   chatStartedMs = millis();
   chatInFlight = true;
   requestPending = true;      // これを最後に立てる。ワーカーが走り出す合図
-  Serial.printf("[chat] ask: %s\n", pendingPrompt);
+  Serial.println("[chat] 録音を始める");
 }
 
 // ---- 本体 -------------------------------------------------------------------
 
-// タップするたびにこの順で話しかける。好きに書き換えてよい。
-const char* prompts[] = {
-  "こんにちは",
-  "今日の気分はどう？",
-  "きみの名前は？",
-  "なにか面白い話をして",
-  "ちょっと疲れたよ",
-};
-const int promptCount = sizeof(prompts) / sizeof(prompts[0]);
-int promptIndex = 0;
-
 void setup() {
   auto cfg = M5.config();
   cfg.internal_spk = true;
+  cfg.internal_mic = true;
   M5.begin(cfg);                 // CoreS3 を自動判別して画面・タッチ・電源を初期化
 
   M5.Speaker.setVolume(80);      // 0-255
@@ -423,12 +533,19 @@ void setup() {
 
   startSpeech("Wi-Fi探し中");
 
+  // 録音バッファは PSRAM から取る。内蔵RAM（約210KB空き）には 960KB は入らない。
+  recBuf = (int16_t*)heap_caps_malloc(RECORD_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+  if (recBuf == nullptr) {
+    // platformio.ini の -DBOARD_HAS_PSRAM を疑う
+    Serial.println("[boot] 録音バッファを確保できなかった");
+  }
+
   if (connectWiFi(20000)) {
     Serial.printf("[wifi] connected. ip=%s rssi=%d\n",
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
     syncTime(10000);
     avatar.setExpression(Expression::Happy);
-    startSpeech("話しかけてね");   // ステータスは1ページ（全角8文字）に収める
+    startSpeech("タップしてね");   // ステータスは1ページ（全角8文字）に収める
 
     // 起動チャイム。鳴ればスピーカーのハードは正常と確定できる。
     // tone() は鳴らし終わるのを待たずに戻るので、続けるには間を空ける。
@@ -474,30 +591,43 @@ void loop() {
   if (touch.isPressed()) touchSeen++;
   if (touch.wasPressed()) tapEvents++;
 
-  // 画面をタップしたら次の質問を投げる。
+  // 画面をタップしたら録音を始める。
   if (touch.wasPressed()) {
     if (WiFi.status() != WL_CONNECTED) {
       // ここで弾かないと「返事がこなかった」と出て、原因が分かりにくくなる
       Serial.println("[touch] Wi-Fi未接続なので無視");
-      M5.Speaker.tone(220, 150, 1);   // 低い音で「まだだよ」
+      if (!micActive) M5.Speaker.tone(220, 150, 1);   // 低い音で「まだだよ」
       avatar.setExpression(Expression::Sleepy);
       startSpeech("まだまってね");
+    } else if (recBuf == nullptr) {
+      Serial.println("[touch] 録音バッファが無いので無視");
+      avatar.setExpression(Expression::Sad);
+      startSpeech("準備できてない");
     } else if (chatInFlight) {
       Serial.println("[touch] 返事待ちなので無視");   // 連打しても API は飛ばない
     } else {
       M5.Speaker.tone(1047, 60, 1);   // タップの手応え
-      avatar.setExpression(Expression::Neutral);   // 考え中は素の顔でいる
-      startSpeech("んーと");
-      askServer(prompts[promptIndex]);
-      promptIndex = (promptIndex + 1) % promptCount;
+      avatar.setExpression(Expression::Neutral);   // 聞いている間は素の顔でいる
+      startSpeech("きいてるよ");
+      startVoiceTurn();
     }
   }
+
+  // 録音が終わったら「考え中」に切り替える。
+  // 吹き出しのバッファを触るのは loop() だけに寄せたいので、描くのはここでやる。
+  static bool wasMicActive = false;
+  if (wasMicActive && !micActive) {
+    startSpeech("んーと");
+  }
+  wasMicActive = micActive;
 
   // 保険。ワーカーが返ってこなくても、原因が何であれ操作可能な状態に戻す。
   if (chatInFlight && millis() - chatStartedMs > CHAT_TIMEOUT_MS) {
     Serial.println("[chat] タイムアウト。強制的に復帰する");
     chatInFlight = false;
     requestPending = false;
+    // マイクはワーカーが握っているので、ここからは触らない（触ると壊れる）。
+    // 表示だけ戻して、操作できる状態にする。
     avatar.setExpression(Expression::Sad);
     startSpeech("返事がこなかった");
   }
@@ -514,6 +644,13 @@ void loop() {
     replyFailed = false;
     avatar.setExpression(Expression::Sad);
     startSpeech("サーバーがないよ");
+  }
+
+  // 喋り出しを拾えなかったとき。サーバーには投げていない。
+  if (heardNothing) {
+    heardNothing = false;
+    avatar.setExpression(Expression::Doubt);
+    startSpeech("きこえないよ");
   }
 
   // 声が出せなかったときは、せめて内容を読めるようにする
@@ -536,11 +673,11 @@ void loop() {
   static uint32_t lastBeatMs = 0;
   if (millis() - lastBeatMs > 5000) {
     lastBeatMs = millis();
-    Serial.printf("[beat] wifi=%d rssi=%d internal=%u touchSeen=%lu taps=%lu inflight=%d\n",
+    Serial.printf("[beat] wifi=%d rssi=%d internal=%u touchSeen=%lu taps=%lu inflight=%d mic=%d\n",
                   WiFi.status(), WiFi.RSSI(),
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                   (unsigned long)touchSeen, (unsigned long)tapEvents,
-                  (int)chatInFlight);
+                  (int)chatInFlight, (int)micActive);
   }
 
   delay(10);                     // CPU を少し休ませる

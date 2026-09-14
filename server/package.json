@@ -5,7 +5,8 @@
   "type": "module",
   "description": "スタックちゃんの頭脳。ESP32からのリクエストを受けてGeminiに中継する",
   "scripts": {
-    "start": "node --env-file=.env server.js"
+    "start": "node --env-file=.env server.js",
+    "chat": "node --env-file=.env chat.js"
   },
   "dependencies": {
     "@google/genai": "^1.0.0"
