@@ -544,7 +544,7 @@ void setup() {
     Serial.printf("[wifi] connected. ip=%s rssi=%d\n",
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
     syncTime(10000);
-    avatar.setExpression(Expression::Happy);
+    avatar.setExpression(Expression::Neutral);   // 起動直後は素の顔でいる
     startSpeech("タップしてね");   // ステータスは1ページ（全角8文字）に収める
 
     // 起動チャイム。鳴ればスピーカーのハードは正常と確定できる。
