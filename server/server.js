@@ -7,12 +7,17 @@
 // 人格を試す: npm run chat （サーバーも実機も要らない）
 
 import { createServer } from "node:http";
+import { statSync } from "node:fs";
 import {
   MODEL, TTS_MODEL, TTS_VOICE, TTS_SAMPLE_RATE,
   askVoice, synthesize, resetHistory, historyLength,
 } from "./brain.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
+
+// 起動時刻と brain.js の更新時刻。**「プロンプトを直したのに反映されない」の切り分けに要る。**
+const STARTED_AT = new Date();
+const BRAIN_PATH = new URL("./brain.js", import.meta.url);
 
 // 1秒あたり48KBある。長い音声は本体のメモリを圧迫するので上限を設ける。
 // 10秒ぶん = 約480KB。
@@ -75,7 +80,16 @@ const server = createServer(async (req, res) => {
 
   // 疎通確認用。ESP32 から繋がるかをまずこれで試す。
   if (req.method === "GET" && url.pathname === "/health") {
-    return sendJson(res, 200, { ok: true, model: MODEL, turns: historyLength() });
+    const brainModifiedAt = statSync(BRAIN_PATH).mtime;
+    return sendJson(res, 200, {
+      ok: true,
+      model: MODEL,
+      turns: historyLength(),
+      startedAt: STARTED_AT.toISOString(),
+      brainModifiedAt: brainModifiedAt.toISOString(),
+      // true なら動いているのは古い人格。再起動が要る。
+      stale: brainModifiedAt > STARTED_AT,
+    });
   }
 
   // 会話履歴をリセット
