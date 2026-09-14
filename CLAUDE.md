@@ -131,9 +131,14 @@ arduino-esp32 2.0.17 止まりで、StackChan-BSP が要求する ESP-IDF 5.x �
 
 ### 表情
 
-サーバーが `/chat-voice` で `{reply, emotion, heard}` を返す（Gemini の `responseSchema` で形を保証）。
+サーバーが `/chat-voice` で `{reply, emotion, heard}` を返す。
 `emotion` は Avatar の6種類 `neutral/happy/sleepy/doubt/sad/angry` に対応し、
 本体側は知らない値を `Neutral` に落とす。**サーバーを直しても焼き直さずに済むようにするため。**
+
+`responseSchema` の `propertyOrdering` は**「聞き取る → 感情を決める → 返事を書く」の
+順に並べること**。挙げた項目から先に生成されるので、`emotion` を `reply` より後ろに
+置くと「書いた文へのラベル付け」になり `neutral` に寄る。先に決めさせると返事全体が
+その感情の色に染まる。`emotion` は `enum` なので知らない値は返ってこない。
 
 **返事の長さは本体の `replyBuf`（512バイト）が上限。** あふれると全角文字の途中で
 切れるので、サーバー側で500バイトまで句点で切っている（`clampReply()`）。

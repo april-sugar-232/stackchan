@@ -90,18 +90,24 @@ export function historyLength() {
 }
 
 // 返事と表情（音声のときは書き起こしも）を1回の呼び出しでまとめて返させる。
-// スキーマを渡せば形は保証される。
+//
+// **`propertyOrdering` の順序に意味がある。** ここに挙げた項目から先に生成されるので、
+// 「聞き取る → 感情を決める → 返事を書く」の順に並べてある。emotion を後ろに回すと
+// 書いた文へのラベル付けになり、neutral に寄る。
+// 表情は enum なので、Avatar が知らない値は返ってこない。
 function buildSchema(withHeard) {
-  const properties = {
-    reply:   { type: "STRING", description: "スタックちゃんの返事" },
-    emotion: { type: "STRING", enum: EMOTIONS, description: "返事に合う表情" },
-  };
-  const required = ["reply", "emotion"];
+  const properties = {};
+  const ordering = [];
+
   if (withHeard) {
     properties.heard = { type: "STRING", description: "話しかけられた内容の書き起こし" };
-    required.push("heard");
+    ordering.push("heard");
   }
-  return { type: "OBJECT", properties, required };
+  properties.emotion = { type: "STRING", enum: EMOTIONS, description: "返事全体に合う表情" };
+  properties.reply = { type: "STRING", description: "スタックちゃんの返事" };
+  ordering.push("emotion", "reply");
+
+  return { type: "OBJECT", properties, propertyOrdering: ordering, required: ordering };
 }
 
 async function generate(contents, withHeard = false) {
