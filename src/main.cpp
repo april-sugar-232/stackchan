@@ -3,6 +3,7 @@
 // 表情つきの返事を声で返す。
 
 #include <M5Unified.h>
+#include <M5StackChan.h>   // 公式スタックチャンの首・ライトバー・頭タッチ
 #include <Avatar.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -498,6 +499,131 @@ void startVoiceTurn() {
   Serial.println("[chat] 録音を始める");
 }
 
+// ---- 首 ---------------------------------------------------------------------
+//
+// 角度の単位は 10 = 1度。左右(yaw)は 0 が正面、上下(pitch)は 0 が水平で、
+// 【上にしか動かない】。だから普段の姿勢を少し上向きにしておき、
+// うなずきはそこから「下へ振る」形で作る（NOTES.md 参照）。
+//
+// Motion.move() は【すぐ返る】。BSP が専用タスクで補間するので、ここでは
+// 「いつ、どの姿勢を指示するか」だけを見ればいい。loop() は止まらない。
+
+const int NECK_HOME_YAW   = 0;
+const int NECK_HOME_PITCH = 150;   // 15度。ここを基準にして上下に振る
+
+// ひとコマ。この姿勢を指示して、hold ミリ秒待ってから次へ進む。
+// hold は「動き終わるまでの時間」も兼ねるので、短すぎると次のコマに追い越される。
+struct NeckFrame {
+  int      yaw;
+  int      pitch;
+  int      speed;   // 0-1000
+  uint32_t hold;
+};
+
+// うれしい → うなずく。
+// 基準（15度）から下は5度しか残っていないので、【一度上げてから振り下ろす】。
+// 実際の人のうなずきもこう動くし、こうしないと振り幅が足りず伝わらない。
+// バネの補間は【行き過ぎない】ようになっているので、オーバーシュートは自分で書く。
+// 下げすぎたあと上に戻しすぎ、そこから落ち着く、の後半2コマがそれ。
+const NeckFrame NECK_NOD[] = {
+  { NECK_HOME_YAW,             240, 700, 220 },   // 反動をつけて一度上げる
+  { NECK_HOME_YAW,              60, 800, 300 },   // ぐっと下げる（振り幅18度）
+  { NECK_HOME_YAW,             260, 650, 260 },   // 勢いで行き過ぎる
+  { NECK_HOME_YAW, NECK_HOME_PITCH, 400, 320 },   // 落ち着く
+};
+
+// 困惑 → 首をかしげる。
+// 傾ける軸（ロール）は無いので、横向きと上向きを混ぜて「かしげてる風」にする。
+const NeckFrame NECK_TILT[] = {
+  { NECK_HOME_YAW, NECK_HOME_PITCH, 400, 150 },
+  {          -220,             230, 350, 1100 },   // 斜め上を見て「ん？」
+  { NECK_HOME_YAW, NECK_HOME_PITCH, 250, 300 },
+};
+
+// 感情なし → 正面に戻るだけ
+const NeckFrame NECK_FRONT[] = {
+  { NECK_HOME_YAW, NECK_HOME_PITCH, 300, 300 },
+};
+
+const size_t NECK_MAX_FRAMES = 4;
+NeckFrame neckFrames[NECK_MAX_FRAMES];
+size_t    neckFrameCount = 0;
+size_t    neckFrameIndex = 0;
+uint32_t  neckNextMs     = 0;
+bool      neckBusy       = false;
+uint32_t  neckIdleAtMs   = 0;   // 次によそ見する時刻
+
+// 次のよそ見を 5〜15秒後に予約する。一定の間隔にすると機械に見えるので毎回ばらす。
+void scheduleGlance() {
+  neckIdleAtMs = millis() + random(5000, 15001);
+}
+
+void neckPlay(const NeckFrame* frames, size_t count) {
+  if (count > NECK_MAX_FRAMES) count = NECK_MAX_FRAMES;
+  memcpy(neckFrames, frames, count * sizeof(NeckFrame));
+  neckFrameCount = count;
+  neckFrameIndex = 0;
+  neckNextMs     = 0;   // 次の updateNeck() で1コマ目を出す
+  neckBusy       = true;
+}
+
+// その場で止める。正面には戻さない（横を向いたまま話を聞く）。
+void neckStop() {
+  neckBusy = false;
+  M5StackChan.Motion.stop();
+  scheduleGlance();
+}
+
+const NeckFrame* neckGestureFor(const char* emotion, size_t* count) {
+  if (strcmp(emotion, "happy") == 0) {
+    *count = sizeof(NECK_NOD) / sizeof(NECK_NOD[0]);
+    return NECK_NOD;
+  }
+  if (strcmp(emotion, "doubt") == 0) {
+    *count = sizeof(NECK_TILT) / sizeof(NECK_TILT[0]);
+    return NECK_TILT;
+  }
+  *count = sizeof(NECK_FRONT) / sizeof(NECK_FRONT[0]);
+  return NECK_FRONT;
+}
+
+// ふいっと横を見て、ながめて、そーっと戻る。向きも角度も間も毎回ばらす。
+void startGlance() {
+  int dir   = random(2) ? 1 : -1;
+  int yaw   = dir * (int)random(200, 301);              // 20〜30度
+  int pitch = NECK_HOME_PITCH + (int)random(-40, 51);   // 11〜20度
+  NeckFrame frames[2] = {
+    { yaw,           pitch,           350, (uint32_t)random(1200, 2200) },
+    { NECK_HOME_YAW, NECK_HOME_PITCH, 200, 800 },
+  };
+  neckPlay(frames, 2);
+}
+
+// loop() から毎回呼ぶ。ここ以外から首を動かさない。
+void updateNeck() {
+  uint32_t now = millis();
+
+  if (neckBusy) {
+    if (now < neckNextMs) return;
+    if (neckFrameIndex >= neckFrameCount) {
+      neckBusy = false;
+      scheduleGlance();
+      return;
+    }
+    const NeckFrame& f = neckFrames[neckFrameIndex++];
+    M5StackChan.Motion.move(f.yaw, f.pitch, f.speed);
+    neckNextMs = now + f.hold;
+    return;
+  }
+
+  // 録音中に動かすとサーボの音をマイクが拾い、喋り終わりの判定が狂う。
+  // 考え中・喋り中も、勝手なよそ見はしない。
+  if (micActive || chatInFlight) return;
+
+  if (now < neckIdleAtMs) return;
+  startGlance();
+}
+
 // ---- 本体 -------------------------------------------------------------------
 
 void setup() {
@@ -515,6 +641,23 @@ void setup() {
   // 消すと PC がポートを開いていないとき loop() ごと固まる（CLAUDE.md 参照）。
   Serial.begin(115200);
   Serial.setTxTimeoutMs(0);
+
+  // 首・ライトバー・頭のタッチを使えるようにする。
+  //
+  // M5StackChan.begin() は中で引数なしの M5.begin() を呼ぶが、M5Unified の begin() は
+  // 2回目以降を自分で弾く。なので【先に M5.begin(cfg) を済ませておけば、こちらの設定が勝つ】。
+  // 順番を逆にすると internal_spk / internal_mic が既定値で初期化され直す。
+  //
+  // ここで通電するのでサーボが前回の保持位置へ勝手に動く。首を動かすコードはまだ無い。
+  // IO エキスパンダの起動待ちで 0.6〜1.9秒ほど止まる（NOTES.md 参照）。
+  M5StackChan.begin();
+  Serial.println("[boot] StackChan BSP ready.");
+
+  // 通電した位置は前回のままなので、まず基準の姿勢へ持っていく。
+  // 起動直後に勢いよく動くと驚かれるので、ゆっくり。
+  randomSeed(esp_random());          // よそ見の間や向きをばらすのに使う
+  M5StackChan.Motion.move(NECK_HOME_YAW, NECK_HOME_PITCH, 200);
+  scheduleGlance();
 
   M5.Display.setBrightness(120); // 0-255
 
@@ -583,6 +726,7 @@ void loop() {
   M5.update();                   // ボタン・タッチの状態を読み直す。毎回必要
 
   updateSpeech();                // セリフを少しずつ進める
+  updateNeck();                  // 首の動きを1コマずつ進める
 
   // 通信タスクが音量から計算した値をそのまま渡す（自動の口アニメは無い）
   avatar.setMouthOpenRatio(mouthTarget);
@@ -607,6 +751,7 @@ void loop() {
       Serial.println("[touch] 返事待ちなので無視");   // 連打しても API は飛ばない
     } else {
       M5.Speaker.tone(1047, 60, 1);   // タップの手応え
+      neckStop();                     // 横を向いたままでいい。動いたまま録ると音を拾う
       avatar.setExpression(Expression::Neutral);   // 聞いている間は素の顔でいる
       startSpeech("きいてるよ");
       startVoiceTurn();
@@ -637,6 +782,11 @@ void loop() {
   if (speechStarted) {
     speechStarted = false;
     avatar.setExpression(emotionToExpression(emotionBuf));
+    // 音・口・表情と同じ瞬間に首も動かす。感情が無いものは正面に戻るだけ
+    // （よそ見の途中でタップされていると、横を向いたまま返事をしてしまうため）。
+    size_t count = 0;
+    const NeckFrame* gesture = neckGestureFor(emotionBuf, &count);
+    neckPlay(gesture, count);
     hideSpeech();
   }
 
@@ -660,6 +810,14 @@ void loop() {
     avatar.setExpression(emotionToExpression(emotionBuf));   // 声が無くても表情は出す
     startSpeech(replyBuf);
   }
+
+  // 1往復が終わったら正面に戻す。声が出せなかったときや返事が来なかったときも、
+  // 横を向いたまま待機に入らないようにする。ジェスチャの途中なら邪魔しない。
+  static bool wasInFlight = false;
+  if (wasInFlight && !chatInFlight && !neckBusy) {
+    neckPlay(NECK_FRONT, sizeof(NECK_FRONT) / sizeof(NECK_FRONT[0]));
+  }
+  wasInFlight = chatInFlight;
 
   // 喋り終わったら素の顔に戻す（表情を残したままだと不自然なため）
   static bool wasSpeaking = false;
