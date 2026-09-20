@@ -481,8 +481,15 @@ TX/RX を同時に持てる。同時に使えないのは M5Unified の作りに
 
 - **`gemini-3.8-live` は structured outputs 非対応。** いま `responseSchema` で
   `{heard, emotion, reply}` をまとめて取っているが、**これが使えない**。`emotion` は
-  function calling に移すことになる。**`propertyOrdering` で「感情を先に決めさせる」
-  という手も使えなくなる**ので、表情が neutral に寄らないかは作ってから確かめる必要がある。
+  function calling に移すことになる。
+  - 「感情を先に決めさせる」順序は**システム指示で再現できる**
+    （「返事を始める前に必ず `setExpression` を呼ぶ」）ので、`propertyOrdering` の
+    代わりは効く。**落ちるのは `required` による「必ず付いてくる」保証のほう**で、
+    呼ばれなければ neutral のまま。毎回表情を変えたいわけではないので許容と判断した。
+  - 既定の function calling は同期で、結果を返すまでモデルが喋り出さない。
+    `behavior: "NON_BLOCKING"` ＋ `scheduling: "SILENT"` にすれば待ちは出ない。
+  - 表情の切り替えは `speechStarted`（声が出た瞬間）なので、**tool call が声より
+    先に届きさえすれば**、音・口・表情が揃う今の挙動はそのまま成立する。
 - `thinking_level` は指定不可。
 - **課金が分単位**（音声入力 $0.005/分、出力 $0.018/分）。いまの「1往復ごとに1回」と違い、
   **繋ぎっぱなしにすると黙っていても課金される**。セッションを張る/畳むの判断が要る。
