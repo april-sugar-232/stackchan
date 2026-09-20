@@ -9,6 +9,7 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <string.h>
+#include <math.h>
 
 #include "secrets.h"   // WIFI_SSID / WIFI_PASSWORD / SERVER_URL。Gitには上げない
 
@@ -708,6 +709,79 @@ void updateNeck() {
   startGlance();
 }
 
+// ---- 頭を撫でられたとき ---------------------------------------------------------
+//
+// 頭の静電センサー（Si12T）は【画面のタッチとは別のIC】で、前・中・後ろの3ゾーンを持つ。
+// 「撫でられた」の判定はライブラリ側で済んでいるので、こちらは `wasSwiped()` を見るだけでいい。
+//
+// 反応はすべて本体の中で完結させる（サーバーには投げない）。
+// 撫でてから喜ぶまでに数秒かかると、撫でたことと結びつかない。
+
+const uint32_t PET_HAPPY_MS = 2500;   // 喜んだ顔でいる長さ
+
+uint32_t pettedUntilMs = 0;   // この時刻まで喜んだ顔でいる
+
+// 撫でられたときの音。
+//
+// **`tone()` の正弦波は、高くすると笛にしか聞こえない。** 小動物の鳴き声に
+// 近づけるには、音程を短く曲げた波形を自分で作って鳴らすしかない。
+//
+// - 音程は 440Hz から上げて戻す。「きゅい」と鳴く形
+// - **倍音を混ぜる。** 純音は電子音だが、倍音があると声っぽくなる
+// - 全体で 0.14秒、音量も低め。**鳴ったと気づく前に終わるくらいでちょうどいい**
+
+const uint32_t PET_CHIRP_RATE    = 16000;
+const size_t   PET_CHIRP_SAMPLES = PET_CHIRP_RATE * 14 / 100;   // 0.14秒
+
+// **playRaw はコピーせずポインタを持つ**ので、消えない場所に置く（約4.5KB）。
+int16_t petChirp[PET_CHIRP_SAMPLES];
+
+// setup() で一度だけ作る。
+void buildPetChirp() {
+  float phase = 0.0f;
+  for (size_t i = 0; i < PET_CHIRP_SAMPLES; i++) {
+    float t = (float)i / (float)PET_CHIRP_SAMPLES;   // 0→1
+
+    // 前半で上がり、後半で少し下がる
+    float freq = (t < 0.55f) ? 440.0f + (680.0f - 440.0f) * (t / 0.55f)
+                             : 680.0f - (680.0f - 520.0f) * ((t - 0.55f) / 0.45f);
+    phase += 2.0f * (float)M_PI * freq / (float)PET_CHIRP_RATE;
+
+    float wave = sinf(phase) + 0.40f * sinf(phase * 2.0f) + 0.15f * sinf(phase * 3.0f);
+
+    // 立ち上がりは速く、終わりはなめらかに消す（ブツッと切れないように）
+    float env = (t < 0.08f) ? (t / 0.08f)
+                            : powf(1.0f - (t - 0.08f) / 0.92f, 1.6f);
+
+    petChirp[i] = (int16_t)(wave * env * 7200.0f);
+  }
+}
+
+// loop() から毎回呼ぶ。首も表情もここで触る（ワーカーからは触らない）。
+void updatePetting() {
+  uint32_t now = millis();
+
+  // 会話中（録音・問い合わせ・再生）は何もしない。録音中に首を動かすとサーボの音を
+  // マイクが拾って喋り終わりの判定が狂うし、マイクを握っている間は音も鳴らせない。
+  if (M5StackChan.TouchSensor.wasSwiped()) {
+    Serial.println("[head] 撫でられた");
+    if (!chatInFlight && !micActive && !speaking) {
+      avatar.setExpression(Expression::Happy);
+      pettedUntilMs = now + PET_HAPPY_MS;
+      neckPlay(NECK_NOD, sizeof(NECK_NOD) / sizeof(NECK_NOD[0]));
+
+      // チャンネル1（効果音）で鳴らす。鳴り終わるのを待たずに戻るので loop() は止まらない。
+      M5.Speaker.playRaw(petChirp, PET_CHIRP_SAMPLES, PET_CHIRP_RATE, false, 1, 1);
+    }
+  }
+
+  // 喜んだ顔から素に戻す。戻す前に話しかけられていたら、表情はそちらのものなので触らない。
+  if (pettedUntilMs != 0 && now >= pettedUntilMs) {
+    pettedUntilMs = 0;
+    if (!chatInFlight && !speaking) avatar.setExpression(Expression::Neutral);
+  }
+}
+
 // ---- 本体 -------------------------------------------------------------------
 
 void setup() {
@@ -717,6 +791,7 @@ void setup() {
   M5.begin(cfg);                 // CoreS3 を自動判別して画面・タッチ・電源を初期化
 
   M5.Speaker.setVolume(80);      // 0-255
+  buildPetChirp();               // 撫でられたときの鳴き声を作っておく
 
   // 0 ならソフトの判定以前に、タッチデバイスを認識できていない
   Serial.printf("[touch] enabled=%d\n", (int)M5.Touch.isEnabled());
@@ -813,9 +888,11 @@ uint32_t tapEvents = 0;
 
 void loop() {
   M5.update();                   // ボタン・タッチの状態を読み直す。毎回必要
+  M5StackChan.TouchSensor.update();   // 頭の静電センサー。画面のタッチとは別のICなので別に読む
 
   updateSpeech();                // セリフを少しずつ進める
   updateNeck();                  // 首の動きを1コマずつ進める
+  updatePetting();               // 頭を撫でられたら喜ぶ
 
   // 通信タスクが音量から計算した値をそのまま渡す（自動の口アニメは無い）
   avatar.setMouthOpenRatio(mouthTarget);
