@@ -384,7 +384,9 @@ void playSpeech(const char* text) {
   serializeJson(req, body);
 
   int code  = http.POST(body);
-  int total = http.getSize();       // Content-Length。総量が分かると進行を管理しやすい
+  // サーバーは生成しながら流してくるので総量が分からず、-1 が返る。
+  // 終わりは切断で知る（受信ループの stream->connected() を見ている）。
+  int total = http.getSize();
   Serial.printf("[tts] POST -> %d size=%d (%lums)\n",
                 code, total, (unsigned long)(millis() - t0));
 
@@ -418,6 +420,11 @@ void playSpeech(const char* text) {
         size_t n = stream->read(dst + filled, min((size_t)avail, want - filled));
         filled += n;
         idleSince = millis();
+      } else if (!stream->connected()) {
+        // サーバーが接続を切った＝これで終わり。**この判定が無いと、最後の
+        // 半端なバッファで 5秒 待たされ、語尾だけ遅れて鳴る。**
+        // Content-Length が無い（総量が分からない）ので、終わりは切断で知る。
+        break;
       } else if (millis() - idleSince > 5000) {
         Serial.println("[tts] 続きが来ないので打ち切る");
         break;

@@ -196,9 +196,16 @@ export async function askVoice(pcm, sampleRate) {
   return { reply, emotion, heard };
 }
 
-// テキストを音声(生PCM)に変換する。
-export async function synthesize(text) {
-  const res = await ai.models.generateContent({
+// テキストを音声(生PCM)に変換する。**できたそばからチャンクで返す。**
+//
+// 一括で受け取ると、喋り出すまでの時間が返事の長さに比例して延びる
+// （124文字で13秒）。ストリーミングなら長さによらず1.3〜1.7秒で喋り出せる。
+// 実測値は NOTES.md 参照。
+//
+// **ストリーミングに対応しているのは 3.1 以降の TTS モデルだけ。**
+// TTS_MODEL を古いものに戻すと、チャンクが1個だけ届く（＝一括と同じ）挙動になる。
+export async function* synthesize(text) {
+  const stream = await ai.models.generateContentStream({
     model: TTS_MODEL,
     contents: [{ parts: [{ text }] }],
     config: {
@@ -209,10 +216,15 @@ export async function synthesize(text) {
     },
   });
 
-  const parts = res.candidates?.[0]?.content?.parts ?? [];
-  const audio = parts.find((p) => p.inlineData)?.inlineData;
-  if (!audio?.data) {
+  let got = false;
+  for await (const chunk of stream) {
+    const parts = chunk.candidates?.[0]?.content?.parts ?? [];
+    const audio = parts.find((p) => p.inlineData)?.inlineData;
+    if (!audio?.data) continue;
+    got = true;
+    yield Buffer.from(audio.data, "base64");
+  }
+  if (!got) {
     throw new Error("音声が返ってこなかった");
   }
-  return Buffer.from(audio.data, "base64");
 }

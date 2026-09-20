@@ -108,27 +108,48 @@ const server = createServer(async (req, res) => {
 
       console.log(`  音声にする  : ${text}`);
       const started = Date.now();
-      const pcm = await synthesize(text);
-      const seconds = pcm.length / (TTS_SAMPLE_RATE * 2);
-      console.log(
-        `  できた      : ${pcm.length.toLocaleString()}バイト ` +
-        `${seconds.toFixed(1)}秒  (${Date.now() - started}ms)`
-      );
+      let sent = 0;
+      let firstMs = 0;
 
-      if (pcm.length > TTS_MAX_BYTES) {
-        console.warn(`  長すぎるので ${TTS_MAX_BYTES} バイトで切る`);
+      // できたそばから流す。総量は最後まで分からないので Content-Length は付かない。
+      for await (const chunk of synthesize(text)) {
+        // ヘッダは最初のチャンクが取れてから書く。
+        // ここより前に失敗したときは、まだ 500 を返せる。
+        if (sent === 0) {
+          firstMs = Date.now() - started;
+          // **chunked にしないこと。** 本体は getStreamPtr() の生のバイト列を
+          // そのまま PCM として鳴らすので、チャンク長のヘッダが混じると音が壊れる。
+          // Connection: close にして、接続を切ることで終わりを伝える。
+          res.useChunkedEncodingByDefault = false;
+          res.writeHead(200, {
+            "Content-Type": `audio/l16; rate=${TTS_SAMPLE_RATE}; channels=1`,
+            "Connection": "close",
+          });
+        }
+
+        // 長すぎる音声は本体のメモリと待ち時間を圧迫するので、ここで打ち切る。
+        const room = TTS_MAX_BYTES - sent;
+        const piece = chunk.length > room ? chunk.subarray(0, room) : chunk;
+        res.write(piece);
+        sent += piece.length;
+        if (sent >= TTS_MAX_BYTES) {
+          console.warn(`  長すぎるので ${TTS_MAX_BYTES} バイトで切る`);
+          break;
+        }
       }
-      const body = pcm.subarray(0, TTS_MAX_BYTES);
 
-      // Content-Length を必ず付ける。本体側が総量を知れると受信ループを組みやすい。
-      res.writeHead(200, {
-        "Content-Type": `audio/l16; rate=${TTS_SAMPLE_RATE}; channels=1`,
-        "Content-Length": body.length,
-      });
-      return res.end(body);
+      const seconds = sent / (TTS_SAMPLE_RATE * 2);
+      console.log(
+        `  できた      : ${sent.toLocaleString()}バイト ` +
+        `${seconds.toFixed(1)}秒  (最初の音まで ${firstMs}ms, 全部で ${Date.now() - started}ms)`
+      );
+      return res.end();
     } catch (err) {
       const msg = String(err.message ?? err);
       console.error("  音声合成エラー:", msg.slice(0, 300));
+      // 途中で切れたときはヘッダを書き終えているので、JSON では返せない。
+      // 本体側は短い音声として受け取る（受信ループが空振りを検知して抜ける）。
+      if (res.headersSent) return res.end();
       return sendJson(res, 500, { error: msg.slice(0, 300) });
     }
   }
