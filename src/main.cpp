@@ -236,10 +236,15 @@ const size_t MAX_CHUNKS    = RECORD_SECONDS * 10;
 
 const int FLOOR_CHUNKS     = 5;    // 最初の0.5秒を暗騒音として測る
 const int SILENCE_CHUNKS   = 15;   // 1.5秒 静かなら喋り終わったとみなす
-const int NO_SPEECH_CHUNKS = 40;   // 4秒 待って何も来なければ諦める
+
+// 喋り出しを待つ時間。タップ直後は「すぐ喋る」つもりなので短くてよいが、
+// **返事のあとは考える間があるので長めに取る**。ここが短いと会話が勝手に終わる。
+const int NO_SPEECH_CHUNKS      = 40;   // 4秒（タップで始めたとき）
+const int NO_SPEECH_CHUNKS_CONT = 60;   // 6秒（返事に続けて聞くとき）
 
 // 喋り終わり（または上限）まで録る。録れたサンプル数を返す。0 は使える音が無かった。
-size_t recordVoice() {
+// noSpeechChunks は「喋り出しを待つ上限」。
+size_t recordVoice(int noSpeechChunks) {
   // 効果音を鳴らし切ってから付け替える。録音中は鳴らせない。
   while (M5.Speaker.isPlaying()) { vTaskDelay(pdMS_TO_TICKS(5)); }
 
@@ -288,7 +293,7 @@ size_t recordVoice() {
       if (level > speechLevel) {
         heardSpeech = true;
         Serial.printf("[mic] しゃべり出しを検知 (%.1f秒)\n", idx / 10.0f);
-      } else if (idx >= (size_t)NO_SPEECH_CHUNKS) {
+      } else if (idx >= (size_t)noSpeechChunks) {
         why = "なにも聞こえない";
         break;
       }
@@ -507,20 +512,35 @@ void chatWorker(void* param) {
     if (requestPending) {
       requestPending = false;
 
-      // まず聞く（この間スピーカーは止まる）。喋り終われば上限を待たずに切り上げる。
-      size_t samples = recordVoice();
-      if (samples > 0) {
-        doChatVoice(samples);      // 音声を送って返事をもらう
-      } else {
-        heardNothing = true;       // 黙って終わらせない。loop() が吹き出しに出す
-      }
+      // **喋り終わったら、タップを待たずにもう一度聞く。** 黙ればそこで会話が終わる。
+      // 1往復ごとにタップさせると会話が続けられないため。
+      // 再生を終えてからマイクを開くので、マイクとスピーカーの排他は今までどおり。
+      bool firstTurn = true;
+      for (;;) {
+        // **見張りは1往復ごとに張り直す。** CHAT_TIMEOUT_MS は1往復ぶんの長さなので、
+        // 会話が続くと普通に超えて、喋っている途中で打ち切られてしまう。
+        chatStartedMs = millis();
 
-      if (replyReady2speak) {      // 返事が取れていれば、続けて声にする
+        // 聞く（この間スピーカーは止まる）。喋り終われば上限を待たずに切り上げる。
+        size_t samples = recordVoice(firstTurn ? NO_SPEECH_CHUNKS : NO_SPEECH_CHUNKS_CONT);
+        if (samples == 0) {
+          // **続きを聞いている最中の無音は「会話が終わった」の合図**なので黙って抜ける。
+          // 最初の1回だけは、マイクが拾えなかったことを伝える（黙って終わると
+          // 固まったのと区別が付かない）。
+          if (firstTurn) heardNothing = true;
+          break;
+        }
+        firstTurn = false;
+
+        doChatVoice(samples);        // 音声を送って返事をもらう
+        if (!replyReady2speak) break;  // 通信に失敗した。loop() が表示する
         replyReady2speak = false;
+
         playSpeech(replyBuf);
+        if (ttsFailed) break;        // 声が出ていないので、続けて聞いても仕方がない
       }
 
-      chatInFlight = false;        // 声を出し終えて、ようやく1往復ぶん完了
+      chatInFlight = false;          // 会話がひと区切りついた
     }
     vTaskDelay(pdMS_TO_TICKS(50));
   }
@@ -827,6 +847,14 @@ void loop() {
     }
   }
 
+  // 録音が始まったら首を止める。**タップ以外にも、返事に続けて聞き始める入口がある**ので、
+  // タップ時だけでなくここでも止める。サーボの音を拾うと喋り終わりの判定が狂う。
+  // 首を触るのは loop() だけに寄せてあるので、ワーカーからは呼ばない。
+  static bool wasMicActive = false;
+  if (!wasMicActive && micActive) {
+    neckStop();
+  }
+  wasMicActive = micActive;
 
   // いま何をしているかはライトバーで出す（吹き出しは使わない）。
   // エラーの赤だけは、気づけるように数秒残す。
