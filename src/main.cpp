@@ -574,6 +574,31 @@ void neckPlay(const NeckFrame* frames, size_t count) {
   neckBusy       = true;
 }
 
+// サーボの応答を待つ。首を動かす前に必ず通すこと。
+//
+// 【通電してから応答を返せるようになるまで 0.8秒ほどかかる】（実測。NOTES.md 参照）。
+// M5StackChan.begin() が戻るのはその途中で、この間に現在角を問い合わせると
+// 通信の失敗が「いま水平を向いている」という答えになって返る。それを出発点にして
+// 動かすと、一度そこへガクッと落としてから動き出す。電源ボタンを押した手が
+// 本体に触れているので、これが一番危ない。
+//
+// 止まっているときの isMoving() は、応答があれば false、無ければ通信失敗の -1 が
+// そのまま「動いている」と読まれて true になる。これを応答の有無として使う。
+void waitServoReady(uint32_t timeoutMs) {
+  uint32_t start = millis();
+  int quiet = 0;
+  while (millis() - start < timeoutMs) {
+    // 応答が返り始めた最初の1回は壊れた値が混じるので、2回続けて静かなことを見る
+    quiet = M5StackChan.Motion.isMoving() ? 0 : quiet + 1;
+    if (quiet >= 2) {
+      Serial.printf("[neck] サーボの応答まで %lums\n", (unsigned long)(millis() - start));
+      return;
+    }
+    delay(50);
+  }
+  Serial.println("[neck] サーボが応答しないまま待ち切った");
+}
+
 // その場で止める。正面には戻さない（横を向いたまま話を聞く）。
 void neckStop() {
   neckBusy = false;
@@ -655,10 +680,15 @@ void setup() {
   // 2回目以降を自分で弾く。なので【先に M5.begin(cfg) を済ませておけば、こちらの設定が勝つ】。
   // 順番を逆にすると internal_spk / internal_mic が既定値で初期化され直す。
   //
-  // ここで通電するのでサーボが前回の保持位置へ勝手に動く。首を動かすコードはまだ無い。
+  // ここでサーボに通電する。【通電してから応答を返すまで 0.8秒ほどかかる】ので、
+  // begin() が戻った直後はまだ黙っている（この後 waitServoReady() で待つ）。
   // IO エキスパンダの起動待ちで 0.6〜1.9秒ほど止まる（NOTES.md 参照）。
   M5StackChan.begin();
   Serial.println("[boot] StackChan BSP ready.");
+
+  // サーボが応答を返すまで待ってから動かす。待たずに動かすと、いまどこを向いて
+  // いるか分からないまま動き出し、一度水平までガクッと落ちる。
+  waitServoReady(3000);
 
   // 通電した位置は前回のままなので、まず基準の姿勢へ持っていく。
   // 起動直後に勢いよく動くと驚かれるので、ゆっくり。
