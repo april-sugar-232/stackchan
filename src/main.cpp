@@ -64,6 +64,38 @@ void hideSpeech() {
   startSpeech("");
 }
 
+// ---- ライトバー（いま何をしているか）-----------------------------------------
+// **吹き出しの代わり。** 「きいてるよ」「んーと」を文字で出すと画面がうるさいので、
+// 色で伝える。特に**タップせずに会話が続くようになったので、「いま聞いている」が
+// 分からないと喋り出せない**。ここが実質の合図になる。
+
+enum class Status { Idle, Listening, Thinking, Speaking, Error };
+
+// 卓上で眩しくない程度に抑える。明るすぎるなら下げる。
+const uint8_t LED_LEVEL = 60;
+
+// 反映は I2C 越し（IOエキスパンダ）なので、**変わったときだけ書く**。
+// 毎回書くとタッチと同じバスを取り合う。
+void setStatus(Status s) {
+  static Status current = Status::Idle;
+  static bool   first   = true;
+  if (!first && s == current) return;
+  first   = false;
+  current = s;
+
+  switch (s) {
+    case Status::Idle:      M5StackChan.showRgbColor(0, 0, 0); break;
+    case Status::Listening: M5StackChan.showRgbColor(0, LED_LEVEL, 0); break;            // 緑: どうぞ
+    case Status::Thinking:  M5StackChan.showRgbColor(0, 0, LED_LEVEL); break;            // 青: 考え中
+    case Status::Speaking:  M5StackChan.showRgbColor(0, LED_LEVEL / 2, LED_LEVEL / 2); break;
+    case Status::Error:     M5StackChan.showRgbColor(LED_LEVEL, 0, 0); break;            // 赤
+  }
+}
+
+// エラーの赤はすぐ消えると気づけないので、この時刻まで出し続ける。
+uint32_t errorUntilMs = 0;
+void flashError() { errorUntilMs = millis() + 3000; }
+
 // loop() から毎回呼ぶ。時間が来ていれば1文字ぶん進める。
 void updateSpeech() {
   if (fullTextBuf[byteIndex] == '\0') return;   // もう出しきった
@@ -790,18 +822,19 @@ void loop() {
       M5.Speaker.tone(1047, 60, 1);   // タップの手応え
       neckStop();                     // 横を向いたままでいい。動いたまま録ると音を拾う
       avatar.setExpression(Expression::Neutral);   // 聞いている間は素の顔でいる
-      startSpeech("きいてるよ");
+      hideSpeech();                   // 「聞いている」はライトバーが出すので文字は消す
       startVoiceTurn();
     }
   }
 
-  // 録音が終わったら「考え中」に切り替える。
-  // 吹き出しのバッファを触るのは loop() だけに寄せたいので、描くのはここでやる。
-  static bool wasMicActive = false;
-  if (wasMicActive && !micActive) {
-    startSpeech("んーと");
-  }
-  wasMicActive = micActive;
+
+  // いま何をしているかはライトバーで出す（吹き出しは使わない）。
+  // エラーの赤だけは、気づけるように数秒残す。
+  if (millis() < errorUntilMs)  setStatus(Status::Error);
+  else if (micActive)           setStatus(Status::Listening);
+  else if (speaking)            setStatus(Status::Speaking);
+  else if (chatInFlight)        setStatus(Status::Thinking);
+  else                          setStatus(Status::Idle);
 
   // 保険。ワーカーが返ってこなくても、原因が何であれ操作可能な状態に戻す。
   if (chatInFlight && millis() - chatStartedMs > CHAT_TIMEOUT_MS) {
@@ -812,9 +845,10 @@ void loop() {
     // 表示だけ戻して、操作できる状態にする。
     avatar.setExpression(Expression::Sad);
     startSpeech("返事がこなかった");
+    flashError();
   }
 
-  // 声が出た瞬間に表情を変えて「んーと」を消す。
+  // 声が出た瞬間に表情を変える。
   // 返事が届いた時点でやると、発声までの数秒が「表情だけ変わって黙っている」状態になる。
   if (speechStarted) {
     speechStarted = false;
@@ -831,6 +865,7 @@ void loop() {
     replyFailed = false;
     avatar.setExpression(Expression::Sad);
     startSpeech("サーバーがないよ");
+    flashError();
   }
 
   // 喋り出しを拾えなかったとき。サーバーには投げていない。
