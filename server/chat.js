@@ -11,9 +11,9 @@ import { ask, resetHistory, MODEL } from "./brain.js";
 
 async function once(text) {
   const started = Date.now();
-  const { reply, emotion } = await ask(text);
+  const { reply, emotion, game } = await ask(text);
   console.log(`スタックちゃん: ${reply}`);
-  console.log(`  (${emotion} / ${Date.now() - started}ms)\n`);
+  console.log(`  (${emotion} / game=${game} / ${Date.now() - started}ms)\n`);
 }
 
 // 【注意】ここで process.exit() を呼んではいけない。

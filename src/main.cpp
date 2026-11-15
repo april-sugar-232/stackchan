@@ -10,6 +10,8 @@
 #include <ArduinoJson.h>
 #include <string.h>
 #include <math.h>
+#include <esp_camera.h>
+#include <img_converters.h>   // fmt2jpg
 
 #include "secrets.h"   // WIFI_SSID / WIFI_PASSWORD / SERVER_URL。Gitには上げない
 
@@ -175,6 +177,9 @@ volatile bool speechStarted = false;
 
 // サーバーが返事と一緒に選んでくれた表情。文字列で来る。
 char emotionBuf[16] = "neutral";
+
+// 声で誘われて遊びが始まるときの合図。"none" 以外なら返事のあとで始める。
+char gameBuf[16] = "none";
 
 // 知らない値が来たら neutral にする（サーバー側を直しても焼き直さずに済む）。
 Expression emotionToExpression(const char* name) {
@@ -359,6 +364,10 @@ void doChatVoice(size_t samples) {
       strncpy(emotionBuf, emotion, sizeof(emotionBuf) - 1);
       emotionBuf[sizeof(emotionBuf) - 1] = '\0';
 
+      const char* game = resDoc["game"] | "none";
+      strncpy(gameBuf, game, sizeof(gameBuf) - 1);
+      gameBuf[sizeof(gameBuf) - 1] = '\0';
+
       // 何と聞こえたか。うまく会話できないときに、マイクの問題か
       // 受け答えの問題かを切り分けるのに要る。
       Serial.printf("[chat] heard: %s\n", resDoc["heard"] | "(聞き取れなかった)");
@@ -506,6 +515,304 @@ void playSpeech(const char* text) {
                 (unsigned long)(millis() - t0));
 }
 
+// ---- あっち向いてホイ --------------------------------------------------------
+// **テンポと公平さが要るところは本体だけで済ませ、指の向きの判定だけ PC に任せる。**
+// 向きは写真を見る前に乱数で決める（後出しにならない）。
+// カメラは首と一緒に動くので、**撮り終わってから首を振る**。
+//
+// 進行はワーカーが受け持ち、カメラの開け閉め・首・表情は loop() に頼む。
+// カメラの開け閉めは I2C を使うので、タッチを読んでいる loop() と同じ流れで行う。
+
+const size_t   SHOT_WIDTH       = 320;
+const size_t   SHOT_HEIGHT      = 240;
+const size_t   SHOT_BYTES       = SHOT_WIDTH * SHOT_HEIGHT * 2;   // RGB565
+const int      SHOT_COUNT       = 3;     // 1枚だと取りこぼすので多数決にする
+const uint32_t SHOT_DELAY_MS    = 300;   // 「ホイ」の声が出てから、指が振り切れるまでの間
+const uint32_t SHOT_INTERVAL_MS = 100;
+const uint32_t CAMERA_WARMUP_MS = 800;   // 開いた直後は明るさの調整が済んでいない
+const int      UNSEEN_LIMIT     = 3;     // 続けて見えなければ、相手がいないとみなして終わる
+
+// 向きは写真の中の向きで揃える。写真の右を見るのは yaw がプラスの方向（実測）。
+// 指と首を同じ基準で比べるので、写真が鏡像かどうかは結果に影響しない。
+enum GameLook { LOOK_NONE = -1, LOOK_UP, LOOK_LEFT, LOOK_RIGHT, LOOK_FRONT };
+const char* const LOOK_NAMES[] = { "up", "left", "right" };
+
+enum CameraRequest { CAMERA_IDLE, CAMERA_OPEN, CAMERA_CLOSE };
+
+volatile int  cameraRequest = CAMERA_IDLE;
+volatile bool cameraOpened  = false;
+volatile int  gameLook      = LOOK_NONE;   // loop() が首を動かす
+volatile int  gameFace      = -1;          // loop() が表情を変える（Expression の値）
+volatile bool clipPlaying   = false;
+
+struct VoiceClip {
+  const char* id;
+  int16_t*    pcm;
+  size_t      samples;
+};
+
+enum ClipId { CLIP_ACCHI, CLIP_HOI, CLIP_SAFE, CLIP_CAUGHT, CLIP_UNSEEN, CLIP_COUNT };
+
+// 一度受け取ったら電源を切るまで持っておく（合計で数百KB。PSRAM に置く）
+VoiceClip clips[CLIP_COUNT] = {
+  { "acchi",  nullptr, 0 },
+  { "hoi",    nullptr, 0 },
+  { "safe",   nullptr, 0 },
+  { "caught", nullptr, 0 },
+  { "unseen", nullptr, 0 },
+};
+
+uint8_t* shotBuf[SHOT_COUNT] = { nullptr };
+
+bool fetchClip(VoiceClip& clip) {
+  if (clip.pcm != nullptr) return true;
+
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(20000);          // サーバーがまだ合成している最中のことがある
+  http.begin(String(SERVER_URL) + "/game-voice?id=" + clip.id);
+  int code  = http.GET();
+  int total = http.getSize();
+  if (code != 200 || total <= 0) {
+    Serial.printf("[game] セリフ %s を受け取れない: %d\n", clip.id, code);
+    http.end();
+    return false;
+  }
+
+  uint8_t* buf = (uint8_t*)heap_caps_malloc(total, MALLOC_CAP_SPIRAM);
+  if (buf == nullptr) {
+    http.end();
+    return false;
+  }
+
+  WiFiClient* stream = http.getStreamPtr();
+  int      received  = 0;
+  uint32_t idleSince = millis();
+  while (received < total && millis() - idleSince < 5000) {
+    int avail = stream->available();
+    if (avail > 0) {
+      received += stream->read(buf + received, min(avail, total - received));
+      idleSince = millis();
+    } else {
+      vTaskDelay(pdMS_TO_TICKS(2));
+    }
+  }
+  http.end();
+
+  if (received < total) {
+    free(buf);
+    return false;
+  }
+  clip.pcm     = (int16_t*)buf;
+  clip.samples = total / sizeof(int16_t);
+  return true;
+}
+
+// 鳴らし始めるだけで戻る。「ホイ」は鳴っている最中に写真を撮るため。
+void startClip(const VoiceClip& clip) {
+  clipPlaying = true;
+  mouthTarget = 0.7f;
+  M5.Speaker.playRaw(clip.pcm, clip.samples, AUDIO_SAMPLE_RATE, false, 1, AUDIO_CHANNEL);
+}
+
+void waitClip() {
+  while (M5.Speaker.isPlaying(AUDIO_CHANNEL)) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  mouthTarget = 0.0f;
+  clipPlaying = false;
+}
+
+void playClip(const VoiceClip& clip) {
+  startClip(clip);
+  waitClip();
+}
+
+// loop() にカメラの開け閉めを頼み、終わるまで待つ。
+void requestCamera(CameraRequest request) {
+  cameraRequest = request;
+  while (cameraRequest != CAMERA_IDLE) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+bool prepareGame() {
+  for (int i = 0; i < CLIP_COUNT; i++) {
+    if (!fetchClip(clips[i])) return false;
+  }
+  for (int i = 0; i < SHOT_COUNT; i++) {
+    if (shotBuf[i] == nullptr) {
+      shotBuf[i] = (uint8_t*)heap_caps_malloc(SHOT_BYTES, MALLOC_CAP_SPIRAM);
+      if (shotBuf[i] == nullptr) return false;
+    }
+  }
+  return true;
+}
+
+// JPEG に圧縮すると1枚 100ms かかり、その間は首を振れない。
+// **生のまま写し取っておき、圧縮は首を振ってから行う。**
+bool captureShots() {
+  // 最新を取る設定でも、最初の1枚は少し前のものが返る
+  camera_fb_t* fb = esp_camera_fb_get();
+  if (fb) esp_camera_fb_return(fb);
+
+  for (int i = 0; i < SHOT_COUNT; i++) {
+    fb = esp_camera_fb_get();
+    if (fb == nullptr || fb->len != SHOT_BYTES) {
+      if (fb) esp_camera_fb_return(fb);
+      Serial.println("[game] 写真が撮れなかった");
+      return false;
+    }
+    memcpy(shotBuf[i], fb->buf, SHOT_BYTES);
+    esp_camera_fb_return(fb);
+    if (i + 1 < SHOT_COUNT) vTaskDelay(pdMS_TO_TICKS(SHOT_INTERVAL_MS));
+  }
+  return true;
+}
+
+// 撮った写真を PC に送り、指の向き（up / left / right / none）を受け取る。
+bool judgeShots(char* result, size_t resultSize) {
+  uint32_t t0 = millis();
+  uint8_t* jpg[SHOT_COUNT] = { nullptr };
+  size_t   len[SHOT_COUNT] = { 0 };
+  size_t   total = 0;
+  bool     ok    = true;
+
+  for (int i = 0; i < SHOT_COUNT && ok; i++) {
+    ok = fmt2jpg(shotBuf[i], SHOT_BYTES, SHOT_WIDTH, SHOT_HEIGHT, PIXFORMAT_RGB565, 80, &jpg[i], &len[i]);
+    total += len[i];
+  }
+
+  uint8_t* body = ok ? (uint8_t*)heap_caps_malloc(total, MALLOC_CAP_SPIRAM) : nullptr;
+  String   sizes;
+  size_t   offset = 0;
+  for (int i = 0; i < SHOT_COUNT; i++) {
+    if (body != nullptr) {
+      memcpy(body + offset, jpg[i], len[i]);
+      offset += len[i];
+      if (i > 0) sizes += ",";
+      sizes += String(len[i]);
+    }
+    free(jpg[i]);
+  }
+  if (body == nullptr) {
+    Serial.println("[game] JPEG にできなかった");
+    return false;
+  }
+
+  HTTPClient http;
+  http.setConnectTimeout(3000);
+  http.setTimeout(5000);
+  http.begin(String(SERVER_URL) + "/game-judge");
+  http.addHeader("Content-Type", "application/octet-stream");
+  http.addHeader("X-Frame-Sizes", sizes);
+  int code = http.POST(body, total);
+
+  bool judged = false;
+  if (code == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString())) {
+      strncpy(result, doc["dir"] | "none", resultSize - 1);
+      result[resultSize - 1] = '\0';
+      judged = true;
+    }
+  }
+  http.end();
+  free(body);
+
+  Serial.printf("[game] 判定 %s -> %d %uB (%lums)\n",
+                judged ? result : "(失敗)", code, (unsigned)total,
+                (unsigned long)(millis() - t0));
+  return judged;
+}
+
+// 締めのひとことは内容が毎回違うので、ふつうの音声合成で言う。
+void sayGameResult(const char* text, const char* emotion) {
+  strncpy(replyBuf, text, sizeof(replyBuf) - 1);
+  replyBuf[sizeof(replyBuf) - 1] = '\0';
+  strncpy(emotionBuf, emotion, sizeof(emotionBuf) - 1);
+  emotionBuf[sizeof(emotionBuf) - 1] = '\0';
+  playSpeech(replyBuf);
+}
+
+// つかまるまで繰り返す。通信に失敗したら replyFailed を立てて戻る。
+void runAcchimuite() {
+  // 始まったらすぐ正面で止まる。よそ見は会話中（chatInFlight）なので起きない
+  gameLook = LOOK_FRONT;
+  gameFace = (int)Expression::Neutral;
+
+  if (!prepareGame()) {
+    replyFailed = true;
+    return;
+  }
+
+  requestCamera(CAMERA_OPEN);
+  if (!cameraOpened) {
+    sayGameResult("ごめん、カメラが使えないみたい。", "sad");
+    return;
+  }
+  vTaskDelay(pdMS_TO_TICKS(CAMERA_WARMUP_MS));
+
+  int  dodged = 0;
+  int  unseen = 0;
+  bool caught = false;
+
+  while (!caught && unseen < UNSEEN_LIMIT) {
+    chatStartedMs = millis();      // 見張りは1ラウンドごとに張り直す
+    gameFace = (int)Expression::Neutral;
+    gameLook = LOOK_FRONT;
+    vTaskDelay(pdMS_TO_TICKS(500));   // 正面に戻りきってから掛け声を始める
+
+    playClip(clips[CLIP_ACCHI]);
+
+    int look = random(3);          // 写真を見る前に決める
+    startClip(clips[CLIP_HOI]);
+    vTaskDelay(pdMS_TO_TICKS(SHOT_DELAY_MS));
+    bool shot = captureShots();
+    gameLook = look;
+    waitClip();
+
+    char finger[8] = "none";
+    if (!shot || !judgeShots(finger, sizeof(finger))) {
+      replyFailed = true;
+      break;
+    }
+    Serial.printf("[game] 首=%s 指=%s\n", LOOK_NAMES[look], finger);
+
+    if (strcmp(finger, "none") == 0) {
+      unseen++;
+      gameFace = (int)Expression::Doubt;
+      if (unseen < UNSEEN_LIMIT) playClip(clips[CLIP_UNSEEN]);
+    } else if (strcmp(finger, LOOK_NAMES[look]) == 0) {
+      caught = true;
+      gameFace = (int)Expression::Sad;
+      playClip(clips[CLIP_CAUGHT]);
+    } else {
+      unseen = 0;
+      dodged++;
+      gameFace = (int)Expression::Happy;
+      playClip(clips[CLIP_SAFE]);
+    }
+  }
+
+  requestCamera(CAMERA_CLOSE);
+  gameLook = LOOK_FRONT;
+  gameFace = (int)Expression::Neutral;
+  vTaskDelay(pdMS_TO_TICKS(400));
+
+  if (replyFailed) return;
+
+  char text[64];
+  if (!caught) {
+    sayGameResult("手が見えないから、おしまいにするね。", "doubt");
+  } else if (dodged == 0) {
+    sayGameResult("いきなりつかまっちゃった。くやしい！", "sad");
+  } else {
+    snprintf(text, sizeof(text), "%d回よけたよ！", dodged);
+    sayGameResult(text, "happy");
+  }
+}
+
 // 常駐ワーカー。起動時に1つだけ作り、仕事が来るのを待ち続ける。
 // リクエストのたびに xTaskCreate する形にしてはいけない（理由は CLAUDE.md）。
 void chatWorker(void* param) {
@@ -539,6 +846,11 @@ void chatWorker(void* param) {
 
         playSpeech(replyBuf);
         if (ttsFailed) break;        // 声が出ていないので、続けて聞いても仕方がない
+
+        if (strcmp(gameBuf, "acchimuite") == 0) {
+          runAcchimuite();
+          if (replyFailed || ttsFailed) break;
+        }
       }
 
       chatInFlight = false;          // 会話がひと区切りついた
@@ -707,6 +1019,81 @@ void updateNeck() {
 
   if (now < neckIdleAtMs) return;
   startGlance();
+}
+
+// ---- あっち向いてホイの、loop() 側 --------------------------------------------
+
+const int LOOK_YAW   = 500;   // 50度
+const int LOOK_PITCH = 450;   // 45度
+
+bool openCamera() {
+  camera_config_t c = {};
+  c.pin_pwdn  = -1;
+  c.pin_reset = -1;
+  c.pin_xclk  = -1;              // CoreS3 はカメラ側に発振器がある
+  // -1 にすると、M5Unified が初期化済みの I2C をカメラと共用する
+  c.pin_sccb_sda  = -1;
+  c.pin_sccb_scl  = -1;
+  c.sccb_i2c_port = M5.In_I2C.getPort();
+  c.pin_d7 = 47; c.pin_d6 = 48; c.pin_d5 = 16; c.pin_d4 = 15;
+  c.pin_d3 = 42; c.pin_d2 = 41; c.pin_d1 = 40; c.pin_d0 = 39;
+  c.pin_vsync = 46;
+  c.pin_href  = 38;
+  c.pin_pclk  = 45;
+  c.xclk_freq_hz = 20000000;
+  c.ledc_timer   = LEDC_TIMER_0;
+  c.ledc_channel = LEDC_CHANNEL_0;
+  c.pixel_format = PIXFORMAT_RGB565;
+  c.frame_size   = FRAMESIZE_QVGA;
+  c.fb_count     = 2;
+  c.fb_location  = CAMERA_FB_IN_PSRAM;
+  c.grab_mode    = CAMERA_GRAB_LATEST;
+
+  uint32_t t0 = millis();
+  esp_err_t err = esp_camera_init(&c);
+  Serial.printf("[game] カメラを開く -> 0x%x (%lums)\n", err, (unsigned long)(millis() - t0));
+  return err == ESP_OK;
+}
+
+// loop() から毎回呼ぶ。ワーカーから頼まれたことを行う。
+void updateGame() {
+  if (cameraRequest == CAMERA_OPEN) {
+    cameraOpened  = openCamera();
+    cameraRequest = CAMERA_IDLE;
+  } else if (cameraRequest == CAMERA_CLOSE) {
+    if (cameraOpened) esp_camera_deinit();
+    cameraOpened  = false;
+    cameraRequest = CAMERA_IDLE;
+  }
+
+  if (gameFace >= 0) {
+    avatar.setExpression((Expression)gameFace);
+    gameFace = -1;
+  }
+
+  int look = gameLook;
+  if (look == LOOK_NONE) return;
+  gameLook = LOOK_NONE;
+
+  if (look == LOOK_FRONT) {
+    neckPlay(NECK_FRONT, sizeof(NECK_FRONT) / sizeof(NECK_FRONT[0]));
+    return;
+  }
+
+  int yaw   = NECK_HOME_YAW;
+  int pitch = NECK_HOME_PITCH;
+  int over  = 0;               // バネの補間は行き過ぎないので、勢いは自分で足す
+  if (look == LOOK_UP) {
+    pitch = LOOK_PITCH;
+    over  = 70;
+  } else {
+    yaw = (look == LOOK_RIGHT) ? LOOK_YAW : -LOOK_YAW;
+  }
+  NeckFrame frames[2] = {
+    { yaw + (yaw > 0 ? 60 : yaw < 0 ? -60 : 0), pitch + over, 1000, 170 },
+    { yaw,                                      pitch,        700,  260 },
+  };
+  neckPlay(frames, 2);
 }
 
 // ---- 頭を撫でられたとき ---------------------------------------------------------
@@ -891,6 +1278,7 @@ void loop() {
   M5StackChan.TouchSensor.update();   // 頭の静電センサー。画面のタッチとは別のICなので別に読む
 
   updateSpeech();                // セリフを少しずつ進める
+  updateGame();                  // あっち向いてホイで頼まれたことをやる
   updateNeck();                  // 首の動きを1コマずつ進める
   updatePetting();               // 頭を撫でられたら喜ぶ
 
@@ -937,7 +1325,7 @@ void loop() {
   // エラーの赤だけは、気づけるように数秒残す。
   if (millis() < errorUntilMs)  setStatus(Status::Error);
   else if (micActive)           setStatus(Status::Listening);
-  else if (speaking)            setStatus(Status::Speaking);
+  else if (speaking || clipPlaying) setStatus(Status::Speaking);
   else if (chatInFlight)        setStatus(Status::Thinking);
   else                          setStatus(Status::Idle);
 

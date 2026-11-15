@@ -12,6 +12,7 @@ import {
   MODEL, TTS_MODEL, TTS_VOICE, TTS_SAMPLE_RATE,
   askVoice, synthesize, resetHistory, historyLength,
 } from "./brain.js";
+import { startJudge, prepareClips, getClip, judgeFrames } from "./game.js";
 
 const PORT = Number(process.env.PORT ?? 3000);
 
@@ -26,6 +27,9 @@ const TTS_MAX_BYTES = 480000;
 // 話しかけられた音声の受け口。16kHz/16bit/モノラルなら1秒32KB。
 // 64秒ぶん。本体の上限(30秒)に対して余裕を持たせてある。
 const VOICE_MAX_BYTES = 2 * 1024 * 1024;
+
+// あっち向いてホイの写真（320x240 の JPEG が数枚で 40KB ほど）
+const PHOTO_MAX_BYTES = 512 * 1024;
 
 function sendJson(res, status, body) {
   const payload = JSON.stringify(body);
@@ -171,15 +175,55 @@ const server = createServer(async (req, res) => {
       if (clipped > samples * 0.01) console.warn("  → 割れている。増幅を下げる");
 
       const started = Date.now();
-      const { reply, emotion, heard } = await askVoice(pcm, sampleRate);
+      const { reply, emotion, heard, game } = await askVoice(pcm, sampleRate);
       console.log(`  なんて言われた: ${heard || "(聞き取れなかった)"}`);
       console.log(`  なんて答えた  : ${reply}`);
       console.log(`  どんな顔で    : ${emotion}  (${Date.now() - started}ms)`);
+      if (game !== "none") console.log(`  遊び          : ${game}`);
 
-      return sendJson(res, 200, { reply, emotion, heard });
+      return sendJson(res, 200, { reply, emotion, heard, game });
     } catch (err) {
       const msg = String(err.message ?? err);
       console.error("  音声チャットエラー:", msg.slice(0, 300));
+      return sendJson(res, 500, { error: msg.slice(0, 300) });
+    }
+  }
+
+  // あっち向いてホイのセリフ。/tts と違い、全部できてから Content-Length 付きで返す。
+  if (req.method === "GET" && url.pathname === "/game-voice") {
+    try {
+      const clip = await getClip(url.searchParams.get("id"));
+      if (!clip) return sendJson(res, 404, { error: "そのセリフはありません" });
+      res.writeHead(200, {
+        "Content-Type": `audio/l16; rate=${TTS_SAMPLE_RATE}; channels=1`,
+        "Content-Length": clip.length,
+      });
+      return res.end(clip);
+    } catch (err) {
+      const msg = String(err.message ?? err);
+      console.error("  セリフのエラー:", msg.slice(0, 300));
+      return sendJson(res, 500, { error: msg.slice(0, 300) });
+    }
+  }
+
+  // 指の向きの判定。本文は JPEG を連結したもので、区切りは X-Frame-Sizes で受ける。
+  if (req.method === "POST" && url.pathname === "/game-judge") {
+    try {
+      const body = await readRawBody(req, PHOTO_MAX_BYTES);
+      const sizes = String(req.headers["x-frame-sizes"] ?? "").split(",").map(Number);
+      if (sizes.some((n) => !(n > 0)) || sizes.reduce((a, b) => a + b, 0) !== body.length) {
+        return sendJson(res, 400, { error: "X-Frame-Sizes が本文と合いません" });
+      }
+
+      let offset = 0;
+      const frames = sizes.map((size) => body.subarray(offset, (offset += size)));
+      const started = Date.now();
+      const { dir, dirs } = await judgeFrames(frames);
+      console.log(`  指の向き      : ${dir}  [${dirs.join(" ")}] (${Date.now() - started}ms)`);
+      return sendJson(res, 200, { dir });
+    } catch (err) {
+      const msg = String(err.message ?? err);
+      console.error("  判定エラー:", msg.slice(0, 300));
       return sendJson(res, 500, { error: msg.slice(0, 300) });
     }
   }
@@ -194,4 +238,6 @@ server.listen(PORT, "0.0.0.0", () => {
   console.log(`  音声   : ${TTS_MODEL} / 声=${TTS_VOICE}`);
   console.log(`  ポート : ${PORT}`);
   console.log(`  疎通   : curl http://localhost:${PORT}/health`);
+  startJudge();
+  prepareClips();
 });

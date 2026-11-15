@@ -1,2 +1,7 @@
 node_modules/
 .env
+
+# あっち向いてホイの判定係（作り方は CLAUDE.md）
+hand/.venv/
+hand/hand_landmarker.task
+hand/__pycache__/

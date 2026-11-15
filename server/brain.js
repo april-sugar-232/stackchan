@@ -56,6 +56,9 @@ reply では「よく聞こえなかった」と素直に言ってください�
 // Avatar が持っている表情。これ以外を返されても本体側で解釈できない。
 const EMOTIONS = ["neutral", "happy", "sleepy", "doubt", "sad", "angry"];
 
+// 本体が始められる遊び。声で誘われたら Gemini がここから選ぶ。
+const GAMES = ["none", "acchimuite"];
+
 // 本体の replyBuf は 512バイト固定で、あふれると strncpy が**全角文字の途中で
 // 切る**（壊れたバイト列がそのまま /tts と吹き出しに回る）。プロンプトで150文字と
 // 頼んではいるが守られない場合があるので、ここで句点まで戻して切っておく。
@@ -104,6 +107,14 @@ function buildSchema(withHeard) {
     properties.heard = { type: "STRING", description: "話しかけられた内容の書き起こし" };
     ordering.push("heard");
   }
+  properties.game = {
+    type: "STRING",
+    enum: GAMES,
+    description:
+      "相手があっち向いてホイをやろうと誘ってきたら acchimuite、それ以外は none。" +
+      "acchimuite のときの reply は承諾の短い一言だけにする。掛け声は本体が言うので reply に書かない。",
+  };
+  ordering.push("game");
   properties.emotion = { type: "STRING", enum: EMOTIONS, description: "返事全体に合う表情" };
   properties.reply = { type: "STRING", description: "スタックちゃんの返事" };
   ordering.push("emotion", "reply");
@@ -133,17 +144,19 @@ async function generate(contents, withHeard = false) {
   let reply = "";
   let emotion = "neutral";
   let heard = "";
+  let game = "none";
   try {
     const parsed = JSON.parse(res.text ?? "{}");
     reply = String(parsed.reply ?? "").trim();
     heard = String(parsed.heard ?? "").trim();
     if (EMOTIONS.includes(parsed.emotion)) emotion = parsed.emotion;
+    if (GAMES.includes(parsed.game)) game = parsed.game;
   } catch (err) {
     // スキーマを渡しているので通常ここには来ないが、来ても会話は止めない
     console.warn("  JSONとして読めなかった:", (res.text ?? "").slice(0, 120));
     reply = (res.text ?? "").trim();
   }
-  return { reply: clampReply(reply), emotion, heard };
+  return { reply: clampReply(reply), emotion, heard, game };
 }
 
 // 履歴に積むのは本文だけ。JSONごと入れると、それを真似た出力を誘発する。
@@ -158,9 +171,9 @@ function pushHistory(userParts, reply) {
 // 文字で話しかける。人格やモデルの確認に使う（実機は音声のほうを使う）。
 export async function ask(userText) {
   const contents = [...history, { role: "user", parts: [{ text: userText }] }];
-  const { reply, emotion } = await generate(contents);
+  const { reply, emotion, game } = await generate(contents);
   pushHistory([{ text: userText }], reply);
-  return { reply, emotion };
+  return { reply, emotion, game };
 }
 
 // 生PCM の前に付ける44バイトの RIFF ヘッダを作る（16bit モノラル固定）。
@@ -195,11 +208,11 @@ export async function askVoice(pcm, sampleRate) {
   };
 
   const contents = [...history, { role: "user", parts: [audioPart] }];
-  const { reply, emotion, heard } = await generate(contents, true);
+  const { reply, emotion, heard, game } = await generate(contents, true);
 
   // 履歴には音声ではなく書き起こしを積む。音声を残すと毎回のトークンが跳ね上がる。
   pushHistory([{ text: heard || "(聞き取れなかった)" }], reply);
-  return { reply, emotion, heard };
+  return { reply, emotion, heard, game };
 }
 
 // テキストを音声(生PCM)に変換する。**できたそばからチャンクで返す。**

@@ -11,8 +11,10 @@ M5Stack CoreS3 上で動く「スタックチャン」（卓上ロボット）�
 
 ```
 スタックちゃん ──HTTP──▶ server/ (Node.js, PC上) ──▶ Gemini API
-(M5Stack CoreS3)     /chat-voice → 録音した声を送る。返事 + 表情 + 聞き取り内容
+(M5Stack CoreS3)     /chat-voice → 録音した声を送る。返事 + 表情 + 聞き取り内容 + 遊びの開始
                      /tts        → 24kHz/16bit/mono の生PCM
+                     /game-voice → あっち向いてホイの決まったセリフ（合成済み）
+                     /game-judge → 写真3枚 ──▶ server/hand/ (Python) が指の向きを判定
 ```
 
 音声認識は挟まない。**Gemini が音声を直接聞ける**ので「音声 → LLM」の1段で済む。
@@ -57,6 +59,15 @@ npm run chat -- こんにちは             # 1回だけ聞いて終わる
 
 **`npm run chat` は実機もサーバーも要らない。** 人格をいじったらまずこれで確かめる。
 
+あっち向いてホイの判定係（Python）は `npm start` が一緒に起動する。初回だけ準備が要る:
+
+```bash
+cd server/hand
+python -m venv .venv
+.venv/Scripts/python.exe -m pip install -r requirements.txt
+curl -L -o hand_landmarker.task https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+```
+
 **スタックちゃんより先にサーバーを起動しておくこと。**
 
 テストは未整備（`test/` は PlatformIO の雛形のみ）。
@@ -74,10 +85,12 @@ npm run chat -- こんにちは             # 1回だけ聞いて終わる
 
 ## 構成
 
-- `src/main.cpp` — 本体のすべて。約570行の単一ファイル
+- `src/main.cpp` — 本体のすべて。約1400行の単一ファイル
 - `server/brain.js` — 人格・モデル・会話・音声合成。**Gemini とのやり取りはここに閉じている**
 - `server/server.js` — HTTP の中継のみ。依存は `@google/genai` だけでフレームワーク無し
 - `server/chat.js` — 文字で話しかけて人格を試す CLI（`npm run chat`）
+- `server/game.js` — あっち向いてホイのセリフの用意と、判定係の起動・多数決
+- `server/hand/judge.py` — 指の向きの判定係。MediaPipe Hand Landmarker を使う。127.0.0.1 のみ
 - `fix_esptool.py` — ビルド後スクリプト。`esptool.exe` を `python -m esptool` に差し替える
 - `NOTES.md` — 環境・ハマりどころ・実測値。**作業前に読む価値がある**
 - `TODO.md` — 残作業のリスト
@@ -176,6 +189,30 @@ arduino-esp32 2.0.17 止まりで、StackChan-BSP が要求する ESP-IDF 5.x �
   「喋り終わり」の判定が狂う。タップで `neckStop()` して、その場で静止させる。
 - 感情に対応する動きは `happy`（うなずく）と `doubt`（首かしげ）だけ。
   **それ以外は正面に戻る**（よそ見の途中で話しかけられると横を向いたままになるため）。
+
+### あっち向いてホイ
+
+会話中に誘うと、Gemini が返事の `game` に `acchimuite` を入れ、返事のあとで始まる。
+`propertyOrdering` は「聞き取る → 遊びを決める → 感情 → 返事」の順。
+上・左・右の3方向で、つかまるまで続ける。**下は使わない**（首は水平より下を向けず、
+カメラも見上げる形で下向きの指が写りにくい）。実測は NOTES.md 参照。
+
+- **テンポと公平さが要るところは本体だけで済ませ、指の向きの判定だけ PC に任せる。**
+  判定に Gemini を使わないのは、1秒前後かかるため。専用モデルなら数十ms。
+- **始まったらすぐ正面を向いて止まる。** よそ見は会話中は起きないので、ゲーム中も起きない。
+- **向く方向は写真を撮る前に乱数で決める。** 後から決めると後出しになる。
+- **カメラは首と一緒に動くので、撮り終わってから首を振る。** さらに JPEG 化（1枚100ms）は
+  首を振ってから行う。撮影中は生の RGB565 を PSRAM に写し取るだけにしてある。
+- **指と首は「写真の中の向き」で比べる。** 写真の右を見るのは yaw がプラス（実測）。
+  これで写真が鏡像かどうかに左右されない。
+- **カメラはゲーム中だけ開く。** 開け閉めは I2C を使うので、タッチを読んでいる `loop()` で行う
+  （ワーカーはフラグで頼むだけ）。I2C は M5Unified のバスを共用させている（`pin_sccb_sda = -1`）。
+- **決まったセリフは事前に合成し、前後の無音を削る。** 音声合成は頭に 0.3秒ほど無音を付けるので、
+  残すと「ホイ」の前に写真を撮ってしまう。
+- 撮影は声の 0.3秒後から 0.1秒おきに3枚。1枚ずつ取りこぼすので多数決にしている。
+- 判定係の合格ラインは既定（0.5）のまま。**上げると右手で右を指した形（手が真横を向く）を落とす。**
+  衣服やアクセサリを手と間違えるのは、合格ラインではなく「人差し指だけ伸びているか」の形の確認で弾く。
+- 遊ぶ距離は 50cm くらい。30cm だと右を指した手が画面から切れる。
 
 ### 頭を撫でる
 
