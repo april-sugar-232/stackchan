@@ -117,6 +117,14 @@ async function generate(contents, withHeard = false) {
     contents,
     config: {
       systemInstruction: SYSTEM_PROMPT + (withHeard ? VOICE_PROMPT : ""),
+      // Google 検索。知らないことを聞かれたときにモデルが自分で引く。
+      // **responseSchema と併用できる**（併用すると 400 になるという報告もあるが、
+      // gemini-3.5-flash-lite では通った）。ただし引いた出典は取れない
+      // （groundingMetadata が空で返る）。読み上げないので困らない。
+      // **検索を引くかはモデルが決める。付けっぱなしでも雑談は遅くならない**
+      // （ツール定義はプロンプトのトークンにも乗らない）。引いた回だけ +1秒ほど。
+      // 実測は NOTES.md 参照。
+      tools: [{ googleSearch: {} }],
       responseMimeType: "application/json",
       responseSchema: buildSchema(withHeard),
     },
