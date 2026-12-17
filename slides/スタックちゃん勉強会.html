@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>卓上ロボットに AI を載せてみた</title>
+<style>
+  :root {
+    --bg: #f3f6f8; --panel: #fff; --ink: #18202c; --muted: #566173; --line: #ccd4de;
+    --device: #0b7f7a; --device-soft: #dcf2f0;
+    --pc: #3b5bdb; --pc-soft: #e6ebfd;
+    --local: #a65f00; --local-soft: #fdeed7;
+    --cloud: #7d42c4; --cloud-soft: #f0e7fb;
+    --cyan: #35e0ee;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; background: #000; overflow: hidden; }
+  body { font-family: "BIZ UDPGothic", "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif; color: var(--ink); }
+  #stage { position: absolute; left: 50%; top: 50%; width: 1280px; height: 720px; transform-origin: 0 0; }
+  section { position: absolute; inset: 0; background: var(--bg); padding: 56px 72px; display: none; flex-direction: column; }
+  section.on { display: flex; }
+  h1 { font-size: 60px; line-height: 1.3; }
+  h2 { font-size: 42px; line-height: 1.35; margin-bottom: 32px; text-wrap: balance; }
+  p, li, td, th { font-size: 26px; line-height: 1.6; }
+  .sub { color: var(--muted); font-size: 22px; }
+  .body { flex: 1; display: flex; flex-direction: column; justify-content: center; min-height: 0; }
+  .cloud { color: var(--cloud); } .local { color: var(--local); }
+  svg { display: block; width: 100%; }
+  svg text { fill: var(--ink); font-family: inherit; }
+  svg .m { fill: var(--muted); }
+  #num { position: absolute; right: 28px; bottom: 18px; font-size: 18px; color: #7b8798; }
+
+  /* ロボットの画面。黒地にシアンの顔 */
+  .face { background: #000; color: #fff; }
+  .face .sub { color: #a9bcc4; }
+  .face svg .ln { fill: var(--cyan); }
+  .split { flex: 1; display: grid; grid-template-columns: 420px 1fr; gap: 64px; align-items: center; }
+  .eye { transform-box: fill-box; transform-origin: center; animation: blink 5s infinite; }
+  @keyframes blink { 0%, 95%, 100% { transform: scaleY(1); } 97% { transform: scaleY(.1); } }
+  @media (prefers-reduced-motion: reduce) { .eye { animation: none; } }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 18px 20px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-weight: 700; } td:first-child, th:first-child { color: var(--muted); width: 190px; font-weight: 400; }
+
+  .row { display: flex; align-items: center; gap: 14px; }
+  .chip { background: var(--panel); border: 2px solid var(--line); border-radius: 10px; padding: 14px 22px; font-size: 26px; }
+  .chip.key { border-color: var(--cloud); background: var(--cloud-soft); font-weight: 700; }
+  .chip small { display: block; font-size: 18px; color: var(--muted); font-weight: 400; font-family: Consolas, monospace; }
+  .to { font-size: 28px; color: var(--muted); }
+  .case + .case { margin-top: 48px; }
+  .case > p { margin-bottom: 14px; }
+  .case > p:last-child { margin: 14px 0 0; }
+
+  .chart { display: grid; grid-template-columns: 130px 1fr; row-gap: 26px; align-items: center; }
+  .chart .lab { font-size: 24px; }
+  .bar { display: flex; align-items: center; gap: 12px; font-size: 22px; height: 34px; font-variant-numeric: tabular-nums; }
+  .bar + .bar { margin-top: 2px; }
+  .bar i { display: block; height: 100%; border-radius: 0 4px 4px 0; background: #a9b4c2; }
+  .bar.st i { background: var(--cloud); } .bar.st { font-weight: 700; }
+  .legend { display: flex; gap: 32px; margin-bottom: 26px; font-size: 22px; }
+  .legend i { display: inline-block; width: 18px; height: 18px; border-radius: 4px; margin-right: 8px; vertical-align: -2px; }
+
+  .lamps { display: flex; gap: 32px; margin-top: 36px; font-size: 24px; }
+  .lamps i { display: inline-block; width: 18px; height: 18px; border-radius: 50%; margin-right: 10px; vertical-align: -1px; }
+  .take { display: grid; grid-template-columns: 1fr 1fr; gap: 32px; }
+  .take div { border-radius: 14px; padding: 30px 34px; }
+  .take b { display: block; font-size: 32px; margin-bottom: 8px; }
+  .next { margin-top: 40px; }
+  .four { align-items: stretch; } .four .to { align-self: center; } .four .chip { flex: 1; padding: 18px 16px; text-align: center; }
+  .four .chip p { margin-top: 12px; font-size: 22px; line-height: 1.45; font-weight: 400; }
+  .gap td { padding: 20px 18px; font-size: 23px; } .gap .sub { font-size: 19px; } .gap td:nth-child(2) { white-space: nowrap; }
+  .eyebrow { font-size: 20px; font-weight: 700; margin-bottom: 8px; }
+  code { font-family: Consolas, monospace; font-size: .9em; }
+  .voices { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; }
+  .voices span { background: var(--panel); border: 1.5px solid var(--line); border-radius: 8px; padding: 8px 6px; text-align: center; }
+  .voices b { display: block; font-size: 21px; font-weight: 400; } .voices small { display: block; font-size: 14px; color: var(--muted); font-family: Consolas, monospace; }
+  .voices .pick { border: 2.5px solid var(--cloud); background: var(--cloud-soft); } .voices .pick b { font-weight: 700; }
+  .wide td { padding: 22px 20px; }
+  .facts td { padding: 14px 16px; } .facts td:first-child { width: 130px; }
+  .tools { display: flex; gap: 16px; margin: 36px 0; }
+  .tools .chip { flex: 1; padding: 16px 10px; text-align: center; white-space: nowrap; }
+  .tools .chip small { font-size: 16px; }
+  .tools .pick { border-color: var(--local); background: var(--local-soft); font-weight: 700; }
+  .steps { padding-left: 1.4em; } .steps li + li { margin-top: 16px; }
+
+  @media print {
+    @page { size: 1280px 720px; margin: 0; }
+    html, body { height: auto; overflow: visible; }
+    #stage { position: static; transform: none !important; height: auto; }
+    section { display: flex; position: relative; height: 720px; break-after: page; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+    #num { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+
+<section class="face" data-t="30" data-note="(先にサーバーを起動し、スタックちゃんの「つながったよ」を確認しておく)
+はい、こちらの机の上にいるのが、スタックちゃんです。
+
+完成品のロボットを買ってきて、中のプログラムを自分で作ったものに載せ替えました。今日は「こんなのができました」という話をします。
+
+この子には、モードが2つあります。前半は、話しかけると答えてくれる「卓上AIアシスタントモード」。後半は、一緒に遊べる「あっち向いてホイモード」です。">
+  <div class="split">
+    <svg viewBox="0 0 420 320" role="img" aria-label="スタックチャンの顔">
+      <circle class="ln eye" cx="110" cy="120" r="20"/><circle class="ln eye" cx="310" cy="120" r="20"/>
+      <rect class="ln" x="140" y="212" width="140" height="10" rx="2"/>
+    </svg>
+    <div>
+      <h1>卓上ロボットに<br>AI を載せてみた</h1>
+      <p class="sub" style="font-size:28px;margin-top:20px">前半：卓上AIアシスタントモード<br>後半：あっち向いてホイモード</p>
+    </div>
+  </div>
+</section>
+
+<section data-t="60" data-note="そもそもスタックチャンって何？というところからいきますね。
+
+スタックチャンは、ししかわさんという日本の方が作って、2021年に公開したロボットです。手のひらサイズで、表情があって、しゃべって、首を振ります。
+
+お仕事では Web の開発をされているそうで、ちょっと親近感がわきますよね。
+
+いちばんの特徴は、オープンソースなことです。プログラムも、ケースの3Dデータも、回路図も、全部公開されています。だから、誰でも自分だけの子を作れるんですね。
+
+顔は M5Stack という小さなコンピュータで、その下に首を動かすモーターが2個ついています。
+
+今は M5Stack 社から完成品も出ていて、ここにいるのがそれです。じゃあ、さっそく動かしてみましょう。">
+  <h2>スタックチャンは、みんなで育てる<br>オープンソースの手のひらロボット</h2>
+  <div class="split" style="grid-template-columns:500px 1fr;gap:40px">
+    <svg viewBox="0 0 640 440" role="img" aria-label="スタックチャンの各部。頭にタッチセンサー、顔に画面・カメラ・マイク・スピーカー、首にサーボモーター2個">
+      <rect x="112" y="284" width="56" height="60" fill="#a9b4c2"/>
+      <rect x="60" y="336" width="160" height="84" rx="16" fill="#fff" stroke="#a9b4c2" stroke-width="3"/>
+      <rect x="10" y="70" width="260" height="220" rx="26" fill="#fff" stroke="#a9b4c2" stroke-width="3"/>
+      <rect x="32" y="96" width="216" height="162" rx="8" fill="#000"/>
+      <g fill="var(--cyan)"><circle cx="88" cy="156" r="10"/><circle cx="192" cy="156" r="10"/><rect x="105" y="204" width="70" height="6"/></g>
+      <g fill="none" stroke="#566173" stroke-width="2"><path d="M200 70V30H318"/><path d="M248 166H318"/><path d="M168 314H318"/></g>
+      <g fill="#566173"><circle cx="200" cy="70" r="5"/><circle cx="248" cy="166" r="5"/><circle cx="168" cy="314" r="5"/></g>
+      <text x="330" y="38" font-size="24">頭：タッチセンサー</text>
+      <text x="330" y="146" font-size="26" font-weight="700">M5Stack CoreS3</text>
+      <text x="330" y="180" font-size="24">画面・カメラ</text>
+      <text x="330" y="214" font-size="24">マイク・スピーカー</text>
+      <text x="330" y="306" font-size="26" font-weight="700">サーボモーター 2個</text>
+      <text x="330" y="340" font-size="24">左右に振る・上下にうなずく</text>
+    </svg>
+    <table class="facts">
+      <tr><td>作者</td><td><b>ししかわさん</b><br><span class="sub">仕事では Web の開発をしている方</span></td></tr>
+      <tr><td>はじまり</td><td>2021年に公開</td></tr>
+      <tr><td>特徴</td><td>プログラム・ケース・回路図を<br><b>すべて公開</b></td></tr>
+      <tr><td>いま</td><td>自作のほか、M5Stack 社の<br>完成品も買える</td></tr>
+    </table>
+  </div>
+</section>
+
+<section class="face" data-t="75" data-note="まずは、自己紹介をしてもらいます。
+
+(画面をタップして、緑に光ったら話しかける)
+「自己紹介して」
+
+(返事を聞いたら)
+こんな感じで、表情を変えながら返事をしてくれます。名前はルーシーといいます。
+
+続けて、ネットで調べないとわからないことも聞いてみます。返事のあとはタップしなくても、緑に光ったらそのまま話しかけられます。
+「今日の東京の天気は？」
+
+(返事を聞いたら)
+ちゃんと今日の天気を調べて答えてくれました。わからないことは、自分で Google 検索してくれるんです。
+
+(天気を調べずに推測で答えたとき：「たまに調べずに答えちゃうんですよね」と笑って、「ちゃんと調べて教えて」ともう一度聞く)
+(動かないとき：「今日はちょっと人見知りみたいです」と言って次へ。あとで録画を見せてもよい)">
+  <div class="split">
+    <svg viewBox="0 0 420 320" role="img" aria-label="スタックチャンの顔">
+      <circle class="ln eye" cx="110" cy="120" r="20"/><circle class="ln eye" cx="310" cy="120" r="20"/>
+      <rect class="ln" x="140" y="212" width="140" height="10" rx="2"/>
+    </svg>
+    <div>
+      <p class="sub eyebrow">前半</p>
+      <h1 style="font-size:50px">実演<br>卓上AIアシスタントモード</h1>
+      <p style="margin-top:24px">「自己紹介して」<br>「今日の東京の天気は？」</p>
+      <div class="lamps"><span><i style="background:#37d067"></i>聞いてる</span><span><i style="background:#4d7dff"></i>考え中</span><span><i style="background:var(--cyan)"></i>喋ってる</span></div>
+    </div>
+  </div>
+</section>
+
+<section data-t="55" data-note="で、今回作ったものの全体の構成が、こちらです。登場人物は4つです。ロボットと、PC の中継サーバー、同じ PC にいる手認識サーバー、それからクラウドの Gemini ですね。
+
+ロボットがやるのは、録音して、しゃべって、表情を変えて、首を振るところまで。考えるのは全部、外にお任せです。
+
+ロボットと PC は Wi-Fi でつながっています。
+
+「直接 Gemini を呼べばいいのでは？」と思うかもしれませんが、API キーをロボットに埋め込むことになっちゃうんですよね。それに、性格やモデルを変えるときも、ロボットに書き込み直さなくて済みます。
+
+ここで一つだけ、色を覚えておいてください。紫がクラウドの Gemini、オレンジが手元で動く MediaPipe です。このあともずっとこの色で出てきます。">
+  <h2>考えるのは外に任せ、ロボットは体に専念する</h2>
+  <div class="body">
+    <svg viewBox="0 0 1136 500" role="img" aria-label="ロボット、PC上の中継サーバーと手認識サーバー、Gemini API の構成図">
+      <defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#566173"/></marker></defs>
+      <rect x="400" y="4" width="336" height="492" rx="16" fill="none" stroke="#a9b4c2" stroke-width="2" stroke-dasharray="7 6"/>
+      <text x="568" y="36" font-size="20" text-anchor="middle" class="m">PC</text>
+      <g text-anchor="middle">
+        <rect x="2" y="54" width="270" height="170" rx="14" fill="var(--device-soft)" stroke="var(--device)" stroke-width="2"/>
+        <text x="137" y="98" font-size="28" font-weight="700">ロボット</text>
+        <text x="137" y="130" font-size="20" class="m">M5Stack CoreS3・C++</text>
+        <text x="137" y="170" font-size="22">声を録る・写真を撮る</text>
+        <text x="137" y="202" font-size="22">喋る・表情・首を振る</text>
+        <rect x="428" y="54" width="280" height="170" rx="14" fill="var(--pc-soft)" stroke="var(--pc)" stroke-width="2"/>
+        <text x="568" y="98" font-size="28" font-weight="700">中継サーバー</text>
+        <text x="568" y="130" font-size="20" class="m">Node.js</text>
+        <text x="568" y="170" font-size="22">リクエストを振り分ける</text>
+        <text x="568" y="202" font-size="22">API キーはここに置く</text>
+        <rect x="428" y="306" width="280" height="170" rx="14" fill="var(--local-soft)" stroke="var(--local)" stroke-width="2"/>
+        <text x="568" y="350" font-size="28" font-weight="700">手認識サーバー</text>
+        <text x="568" y="382" font-size="20" class="m">Python + MediaPipe</text>
+        <text x="568" y="422" font-size="22">写真から</text>
+        <text x="568" y="454" font-size="22">指の向きを返す</text>
+        <rect x="864" y="54" width="270" height="170" rx="14" fill="var(--cloud-soft)" stroke="var(--cloud)" stroke-width="2"/>
+        <text x="999" y="98" font-size="28" font-weight="700">Gemini API</text>
+        <text x="999" y="130" font-size="20" class="m">Google のクラウド</text>
+        <text x="999" y="170" font-size="22">声を聞いて返事を考える</text>
+        <text x="999" y="202" font-size="22">返事を声にする</text>
+        <g font-size="20" class="m">
+          <text x="336" y="112" class="m">声・写真</text><text x="336" y="184" class="m">声・判定</text><text x="336" y="78" font-size="22" font-weight="700">Wi-Fi</text><text x="800" y="78" font-size="22" font-weight="700">ネット</text>
+          <text x="800" y="112" class="m">人の声</text><text x="800" y="184" class="m">返事の声</text>
+        </g>
+      </g>
+      <g stroke="#566173" stroke-width="2.5" marker-end="url(#ah)">
+        <path d="M276 126H396"/><path d="M396 152H276" /><path d="M740 126H860"/><path d="M860 152H740"/>
+        <path d="M548 228V302"/><path d="M588 302V228"/>
+      </g>
+      <text x="536" y="272" font-size="20" text-anchor="end" class="m">写真</text><text x="600" y="272" font-size="20" class="m">向き</text>
+    </svg>
+  </div>
+</section>
+
+<section data-t="85" data-note="では、さっきのアシスタントモードの中身です。Gemini のモデルを2つ、役割を分けて使っています。
+
+1つ目が、Gemini 3.5 Flash-Lite。話を聞いて、返事を考える係です。名前に Lite とあるとおり、軽くて速いモデルです。会話は間が命なので、速さで選びました。雑談の返事なら、だいたい1秒ちょっとで返ってきます。
+
+軽いのに、声もそのまま聞けます。性格も、文章で書いて渡しているだけです。
+
+わからないことは、自分で Google 検索して答えてくれます。
+
+2つ目が、Gemini 3.8 Flash-Lite TTS。こちらは、文を声にする専門の係です。最近出た新しいモデルです。びっくりしたのが声の種類で、最初から日本語話者として作られた声だけで115種類もあるんです。しかも1つずつ、年齢や出身地、職業まで決まっていて、大阪や福岡の人もいます。この子は、その中から「25歳、東京出身の先生」の声を選びました。会話調で、ちょっと乾いたユーモアがあるのが、この子の性格に合っていたんです。
+
+(声のメモ：ja-jp-tutor-3＝25歳・東京出身・大学の先生。会話調、少し乾いたユーモア、あたたかい。115種類の内訳は東京73・大阪22・福岡20、21〜74歳)">
+  <p class="sub eyebrow">前半：卓上AIアシスタントモード</p>
+  <h2>会話は、<span class="cloud">Gemini のモデル2つ</span>で分担している</h2>
+  <div class="body">
+    <table>
+      <tr><th></th><th class="cloud">聞いて、考える</th><th class="cloud">声にする</th></tr>
+      <tr><td>モデル</td><td><b>Gemini 3.5 Flash-Lite</b></td><td><b>Gemini 3.8 Flash-Lite TTS</b></td></tr>
+      <tr><td>特徴</td><td>軽くて速い。声も聞ける</td><td><b>日本語話者の声が115種類</b></td></tr>
+      <tr><td>任せたこと</td><td>返事・表情・ネット検索</td><td>返事を声にする（作りながら送る）</td></tr>
+      <tr><td>速さ</td><td>雑談の返事 1.0〜1.2秒</td><td>最初の音が届くまで 約0.7秒</td></tr>
+    </table>
+    <p class="sub" style="margin-top:16px">速さは実測（返事は文字で入力したとき）</p>
+  </div>
+</section>
+
+<section data-t="40" data-note="まず、聞くところの工夫です。音声で対話するときって、音声認識して、LLM に渡して、音声合成する、という3段にするのが定番なんですね。
+
+でも Gemini は、声をそのまま聞けるんです。だったら音声認識はいらないよね、ということで省きました。
+
+録った声をそのまま渡すと、1回呼ぶだけで、聞き取った内容と、返事と、表情がまとめて返ってきます。段が1つ減るので、作りもシンプルになりました。">
+  <h2>音声認識を挟まず、<span class="cloud">Gemini</span> に声を直接聞かせる</h2>
+  <div class="body">
+    <div class="case">
+      <p class="sub">よくある形</p>
+      <div class="row"><span class="chip">声</span><span class="to">→</span><span class="chip">音声認識</span><span class="to">→</span><span class="chip">LLM</span><span class="to">→</span><span class="chip">音声合成</span><span class="to">→</span><span class="chip">返事の声</span></div>
+    </div>
+    <div class="case">
+      <p class="sub">スタックちゃん</p>
+      <div class="row"><span class="chip">声</span><span class="to">→</span><span class="chip key">LLM が直接聞く</span><span class="to">→</span><span class="chip">音声合成</span><span class="to">→</span><span class="chip">返事の声</span></div>
+      <p>聞き取った内容・表情・返事の文が、1回の呼び出しでまとめて返る</p>
+    </div>
+  </div>
+</section>
+
+<section data-t="45" data-note="次は、しゃべるところの工夫です。声のモデルは、声を作りながら、できたところから送ってくれるんです。
+
+全部できあがるのを待つと、返事が長いほど待たされますよね。真ん中の58文字だと、7.8秒。これを、届いたそばから鳴らすようにすると、1.3秒でしゃべり出します。
+
+しかも、124文字でも1.4秒。長さに関係なく、ほぼ同じです。
+
+実際はこの前に、返事を考える1秒ちょっとが乗りますが、それでもだいぶ会話らしくなりました。">
+  <h2>作りながら流すと、長い返事でも待たせない</h2>
+  <div class="body">
+    <p class="sub" style="margin-bottom:14px">音声合成を頼んでから、喋り出すまでの時間（前のモデル 3.1 Flash TTS で測定）</p>
+    <div class="legend"><span><i style="background:#a9b4c2"></i>全部作ってから再生</span><span><i style="background:var(--cloud)"></i>作りながら再生</span></div>
+    <div class="chart">
+      <div class="lab">13文字</div><div><div class="bar" title="13文字・全部作ってから：3249ms"><i style="width:21.8%"></i>3.2秒</div><div class="bar st" title="13文字・作りながら：1688ms"><i style="width:11.3%"></i>1.7秒</div></div>
+      <div class="lab">58文字</div><div><div class="bar" title="58文字・全部作ってから：7791ms"><i style="width:52.2%"></i>7.8秒</div><div class="bar st" title="58文字・作りながら：1303ms"><i style="width:8.7%"></i>1.3秒</div></div>
+      <div class="lab">124文字</div><div><div class="bar" title="124文字・全部作ってから：13437ms"><i style="width:90%"></i>13.4秒</div><div class="bar st" title="124文字・作りながら：1383ms"><i style="width:9.3%"></i>1.4秒</div></div>
+    </div>
+  </div>
+</section>
+
+<section class="face" data-t="105" data-note="ここからは後半、あっち向いてホイモードです。アシスタントモードで話している途中に誘うと、そのまま遊びが始まります。やってみますね。
+
+(画面をタップして、緑に光ったら話しかける)
+「ねえ、あっち向いてホイしよう！」
+
+(50cm くらい離れ、人差し指1本を顔の高さで出す。「ホイ」で上・左・右を指す。下は使わない)
+(つかまるまで続く。長引いたら話しながら進める)
+
+(終わったら)
+はい、こんな感じで遊べます。
+ここで、みなさんに質問です。いま、指の向きをどうやって判定していたと思いますか？
+
+(動かないとき：「ちょっとご機嫌ななめみたいなので、録画で見てください」と言って録画に切り替える。2分を超えたら次へ)
+(首の動きを聞かれたら：向きは写真を撮る前に乱数で決めているので、後出しではない)">
+  <div class="split">
+    <svg viewBox="0 0 420 320" role="img" aria-label="スタックチャンの笑った顔">
+      <g fill="none" stroke="var(--cyan)" stroke-width="12" stroke-linecap="round"><path d="M84 126Q110 92 136 126"/><path d="M284 126Q310 92 336 126"/></g>
+      <path class="ln" d="M140 200H280Q270 262 210 262T140 200Z"/>
+    </svg>
+    <div>
+      <p class="sub eyebrow">後半</p>
+      <h1>実演<br>あっち向いてホイモード</h1>
+      <p style="margin-top:24px">「ホイ！」で、上・左・右のどれかを指さす。<br>首と同じ向きなら、つかまえた。</p>
+      <div class="lamps"><span><i style="background:#37d067"></i>聞いてる</span><span><i style="background:#4d7dff"></i>考え中</span><span><i style="background:var(--cyan)"></i>喋ってる</span></div>
+    </div>
+  </div>
+</section>
+
+<section data-t="50" data-note="正解は、Gemini ではなくて、MediaPipe です。
+
+MediaPipe は、Google がオープンソースで出している、機械学習の道具箱みたいなものです。手や顔を見つけたり、物を見分けたりする学習済みのモデルが、すぐ使える形で入っています。
+
+しかも、スマホやブラウザ、Python など、手元で動きます。クラウドに送らないので、API 代もかかりません。
+
+Gemini みたいに会話はできなくて、それぞれが一つのことだけをやります。遊びはテンポが命なので、速いこちらにしました。今回は、手の関節を見つける Hand Landmarker を使いました。">
+  <h2>指の向きを見ていたのは Gemini ではなく、<br><span class="local">MediaPipe</span></h2>
+  <div class="body">
+    <p><b>Google がオープンソースで出している、機械学習の道具箱。</b><br>学習済みのモデルが、すぐ使える形で入っている</p>
+    <div class="tools">
+      <span class="chip pick">手の関節<small>Hand Landmarker</small></span>
+      <span class="chip">顔<small>Face Landmarker</small></span>
+      <span class="chip">体の姿勢<small>Pose Landmarker</small></span>
+      <span class="chip">物を見分ける<small>Object Detector</small></span>
+      <span class="chip">音の分類<small>Audio Classifier</small></span>
+    </div>
+    <p>スマホ・ブラウザ・Python など、<b>手元で動く。</b>クラウドに送らない</p>
+  </div>
+</section>
+
+<section data-t="45" data-note="中では、2段階で動いています。
+
+まず、写真から手のひらを探します。次に、そこを切り抜いて、関節21か所の位置を出します。実際の写真 約3万枚と、CG の手で学習しているそうです。
+
+MediaPipe がやってくれるのは、ここまで。「右を指してます」とは教えてくれないんです。
+
+なので、その先は自分で書きました。人差し指の付け根から指先に矢印を引いて、向きを決めます。人差し指だけ伸びているかも見ています。
+
+モデルは約8MB で、PC の CPU でも1枚24ミリ秒。3枚撮って、多数決にしています。">
+  <h2>関節の位置を出すのが <span class="local">MediaPipe</span>、<br>向きを決めるのは自分のコード</h2>
+  <div class="split" style="grid-template-columns:280px 1fr">
+    <svg viewBox="60 40 190 310" style="height:410px" role="img" aria-label="手の関節21点。人差し指の付け根から指先への矢印で向きを決める">
+      <defs><marker id="ao" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="4" markerHeight="4" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="var(--local)"/></marker></defs>
+      <g fill="none" stroke="#a9b4c2" stroke-width="3" stroke-linejoin="round">
+        <path d="M150 330L110 300L86 264L98 236L124 226"/><path d="M150 330L118 200L150 194L182 202L210 218L150 330"/>
+        <path d="M150 194L149 158L156 184L156 212"/><path d="M182 202L184 170L189 196L186 222"/><path d="M210 218L214 191L218 212L212 234"/>
+      </g>
+      <path d="M118 200L107 76" stroke="var(--local)" stroke-width="7" marker-end="url(#ao)"/>
+      <g fill="#566173"><circle cx="150" cy="330" r="5"/><circle cx="110" cy="300" r="5"/><circle cx="86" cy="264" r="5"/><circle cx="98" cy="236" r="5"/><circle cx="124" cy="226" r="5"/><circle cx="150" cy="194" r="5"/><circle cx="149" cy="158" r="5"/><circle cx="156" cy="184" r="5"/><circle cx="156" cy="212" r="5"/><circle cx="182" cy="202" r="5"/><circle cx="184" cy="170" r="5"/><circle cx="189" cy="196" r="5"/><circle cx="186" cy="222" r="5"/><circle cx="210" cy="218" r="5"/><circle cx="214" cy="191" r="5"/><circle cx="218" cy="212" r="5"/><circle cx="212" cy="234" r="5"/></g>
+      <g fill="var(--local)"><circle cx="118" cy="200" r="7"/><circle cx="114" cy="155" r="6"/><circle cx="110.500" cy="115" r="6"/><circle cx="107" cy="66" r="7"/></g>
+    </svg>
+    <div>
+      <ol class="steps">
+        <li><b class="local">手のひらを探す</b></li>
+        <li><b class="local">切り抜いて、関節21点の座標を出す</b></li>
+        <li><b>人差し指の付け根から指先への矢印で、向きを決める</b><br><span class="sub">ここは自分で書いた。人差し指だけ伸びているかも確かめる</span></li>
+      </ol>
+      <p style="margin-top:28px"><b style="font-size:52px">24ms</b>　<span class="sub">写真1枚の判定（PC の CPU、中央値）。モデルは約8MB</span></p>
+    </div>
+  </div>
+</section>
+
+<section data-t="50" data-note="はい、まとめです。
+
+卓上AIアシスタントモードは、Gemini で、声を聞いて、表情つきで返事をして、わからないことは検索して答えます。あっち向いてホイモードは、MediaPipe で指の向きを見分けて、一緒に遊べます。
+
+どちらも、自分でモデルを学習させたわけではなくて、公開されているものを組み合わせただけです。なので、みなさんもわりとすぐに試せると思います。
+
+次は、スタックチャンに手か足をはやしたいです。今は首しか動かないので、手を振ったり、歩いたりできたら、もっと生き物っぽくなると思っています。
+
+作り方のメモは Zenn に書いているので、よかったら見てみてください。私からは以上です。ありがとうございました！
+
+(質問を受ける。時間が余ったら、次の「おまけ」へ。もう一回遊ぶのもあり)">
+  <h2>まとめ</h2>
+  <div class="body">
+    <div class="take">
+      <div style="background:var(--cloud-soft)"><b class="cloud">卓上AIアシスタントモード</b><p>Gemini が声を聞いて、表情つきで返事。<br>わからないことは検索して答える。</p></div>
+      <div style="background:var(--local-soft)"><b class="local">あっち向いてホイモード</b><p>MediaPipe が指の向きを見分けて、<br>一緒に遊べる。</p></div>
+    </div>
+    <p class="next"><b>次にやりたいこと：</b>スタックチャンに手か足をはやす</p>
+  </div>
+</section>
+
+<section data-t="0" data-note="(時間が余ったとき用。上から時間のぶんだけ)
+
+少し時間があるので、おまけを。私、もともと Web 系で、組み込みは初めてだったので、「え、そうなの？」って戸惑ったところを3つ紹介します。
+
+まず、メモリです。Web だと、音声データを変数に入れるくらい、何も考えずにやりますよね。でもこの子は、メインのメモリが 512KB しかないんです。声を30秒録ると 960KB なので、もうそれだけで入りません。「この変数、どこに置く？」から考えないといけないんです。録音は、PSRAM という 8MB の追加メモリに置いています。
+
+次が、Wi-Fi です。この子は 2.4GHz にしかつながりません。スマホや PC が普通につながっている Wi-Fi でも、それが 5GHz だと、この子だけつながらないんです。これは、頭脳の ESP32-S3 というチップの Wi-Fi が、もともと 2.4GHz しか使えない作りだからなんです。設定やコードではどうにもならないので、知らないとハマります。
+
+最後が、間違えたときです。Web の画面なら、開発中にレイアウトを間違えても、見た目が崩れるだけで済みますよね。でも首はモーターなので、変な数値を送ったら、首が変なところまで回って壊れちゃうんじゃないかと思って。最初のころは、ひやひやしながら数値を入力していました。">
+  <h2>おまけ：Web 開発の感覚でいて、戸惑ったところ</h2>
+  <div class="body">
+    <table class="gap">
+      <tr><th></th><th>Web の感覚だと</th><th>スタックチャンでは</th></tr>
+      <tr><td>メモリ</td><td>データは気にせず<br>変数に入れる</td><td><b>30秒の録音（960KB）が、RAM（512KB）に入らない</b><br><span class="sub">どのメモリに置くかから考える。録音は追加の PSRAM（8MB）へ</span></td></tr>
+      <tr><td>Wi-Fi</td><td>PC がつながるなら<br>つながるはず</td><td><b>2.4GHz だけ。5GHz の Wi-Fi にはつながらない</b><br><span class="sub">頭脳のチップ（ESP32-S3）の Wi-Fi が、2.4GHz 専用の作り。コードでは直せない</span></td></tr>
+      <tr><td>間違えると</td><td>レイアウトを間違えても、<br>見た目が崩れるだけ</td><td><b>変な数値で、首を壊しそうでひやひや</b><br><span class="sub">首はモーター。数値を入力するたびに緊張した</span></td></tr>
+    </table>
+  </div>
+</section>
+
+<div id="num"></div>
+</div>
+<script>
+const slides = [...document.querySelectorAll("section")];
+const stage = document.getElementById("stage");
+const title = s => s.querySelector("h1,h2").innerText.replace(/\n/g, " ");
+const mmss = t => Math.floor(t / 60) + ":" + String(Math.floor(t % 60)).padStart(2, "0");
+let cur = 0, notes = null, startedAt = null;
+
+function fit() {
+  const k = Math.min(innerWidth / 1280, innerHeight / 720);
+  stage.style.transform = `scale(${k}) translate(-50%, -50%)`;
+}
+function show(i) {
+  cur = Math.max(0, Math.min(slides.length - 1, i));
+  slides.forEach((s, n) => s.classList.toggle("on", n === cur));
+  document.getElementById("num").textContent = (cur + 1) + " / " + slides.length;
+  history.replaceState(null, "", "#" + (cur + 1));
+  if (cur > 0 && startedAt === null) startedAt = Date.now();   // 2枚目へ進んだら計り始める
+  drawNotes();
+}
+// 手元用の台本。別ウィンドウなので、投影する画面には出ない
+function openNotes() {
+  notes = window.open("", "notes", "width=960,height=880");
+  if (!notes) { alert("ポップアップを許可すると台本が開きます"); return; }
+  notes.document.body.innerHTML = '<div id="c"></div><h1 id="h"></h1><div id="n"></div><p id="x"></p>';
+  notes.document.title = "台本";
+  notes.document.body.style.cssText = 'font:20px/1.7 "BIZ UDPGothic","Yu Gothic UI",sans-serif;margin:24px;color:#18202c;background:#fff';
+  const $ = id => notes.document.getElementById(id);
+  $("c").style.cssText = "font-size:24px;font-weight:700";
+  $("h").style.cssText = "font-size:26px;line-height:1.4";
+  $("n").style.whiteSpace = "pre-line";
+  $("x").style.color = "#566173";
+  notes.document.onkeydown = onKey;
+  drawNotes();
+}
+function drawNotes() {
+  if (!notes || notes.closed) return;
+  const $ = id => notes.document.getElementById(id);
+  $("h").textContent = (cur + 1) + ". " + title(slides[cur]);
+  $("n").textContent = slides[cur].dataset.note;
+  $("x").textContent = slides[cur + 1] ? "次：" + title(slides[cur + 1]) : "最後のスライド";
+  tick();
+}
+function tick() {
+  if (!notes || notes.closed) return;
+  const due = slides.slice(0, cur + 1).reduce((a, s) => a + Number(s.dataset.t), 0);
+  const now = startedAt === null ? 0 : (Date.now() - startedAt) / 1000 + Number(slides[0].dataset.t);
+  notes.document.getElementById("c").textContent =
+    (startedAt === null ? "開始前" : "経過 " + mmss(now)) + "　／　このスライドは " + mmss(due) + " までに終える";
+}
+function onKey(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key;
+  if (["ArrowRight", "ArrowDown", "PageDown", " ", "Enter"].includes(k)) show(cur + 1);
+  else if (["ArrowLeft", "ArrowUp", "PageUp", "Backspace"].includes(k)) show(cur - 1);
+  else if (k === "Home") { startedAt = null; show(0); }
+  else if (k === "End") show(slides.length - 1);
+  else if (k === "n" || k === "N") openNotes();
+  else if (k === "f" || k === "F") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  else return;
+  e.preventDefault();
+}
+addEventListener("keydown", onKey);
+addEventListener("resize", fit);
+stage.addEventListener("click", e => show(cur + (e.clientX < innerWidth / 3 ? -1 : 1)));
+setInterval(tick, 1000);
+fit();
+show((parseInt(location.hash.slice(1)) || 1) - 1);
+</script>
+</body>
+</html>
