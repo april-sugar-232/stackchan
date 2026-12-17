@@ -8,7 +8,8 @@ import { GoogleGenAI } from "@google/genai";
 export const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite";
 
 // 音声合成。出力は 24kHz / 16bit / モノラルの生PCM（audio/l16）。
-export const TTS_MODEL = process.env.TTS_MODEL ?? "gemini-3.1-flash-tts-preview";
+// 3.1 Flash TTS の後継。喋り出しも合成全体も 3.1 より速い（実測は NOTES.md）。
+export const TTS_MODEL = process.env.TTS_MODEL ?? "gemini-3.8-flash-lite-tts";
 export const TTS_VOICE = process.env.TTS_VOICE ?? "Kore";
 export const TTS_SAMPLE_RATE = 24000;
 
@@ -221,7 +222,7 @@ export async function askVoice(pcm, sampleRate) {
 // （124文字で13秒）。ストリーミングなら長さによらず1.3〜1.7秒で喋り出せる。
 // 実測値は NOTES.md 参照。
 //
-// **ストリーミングに対応しているのは 3.1 以降の TTS モデルだけ。**
+// **ストリーミングに対応しているのは 3.1 以降の TTS モデルだけ**（3.8 も対応）。
 // TTS_MODEL を古いものに戻すと、チャンクが1個だけ届く（＝一括と同じ）挙動になる。
 export async function* synthesize(text) {
   const stream = await ai.models.generateContentStream({
@@ -236,7 +237,11 @@ export async function* synthesize(text) {
   });
 
   let got = false;
+  let blocked = "";
   for await (const chunk of stream) {
+    // 3.1 Flash TTS は無害な文を PROHIBITED_CONTENT で弾くことがあった。
+    // 音声なしでここに理由だけ入って返るので、拾ってログに出す。
+    blocked ||= chunk.promptFeedback?.blockReason ?? "";
     const parts = chunk.candidates?.[0]?.content?.parts ?? [];
     const audio = parts.find((p) => p.inlineData)?.inlineData;
     if (!audio?.data) continue;
@@ -244,6 +249,6 @@ export async function* synthesize(text) {
     yield Buffer.from(audio.data, "base64");
   }
   if (!got) {
-    throw new Error("音声が返ってこなかった");
+    throw new Error("音声が返ってこなかった" + (blocked ? `（ブロック: ${blocked}）` : ""));
   }
 }
